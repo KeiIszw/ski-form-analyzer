@@ -1,8 +1,13 @@
 /**
  * Motion Photo（1ターン多重露光合成画像）生成モジュール。
  *
- * 動画の指定区間から等間隔にフレームを抽出し、MediaPipe Pose Landmarker の
- * セグメンテーションマスクを用いてスキーヤーのみを切り抜いて1枚の背景へ合成する。
+ * 動画の指定区間から等間隔にフレームを抽出し、DEIMv2-N + RTMPose でスキーヤーの枠と骨格を推定したうえで、
+ * 人物を切り抜いて1枚の背景へ合成する。
+ *
+ * 切り抜き方式の優先順位:
+ *   1. MediaPipe Pose Landmarker のセグメンテーションマスク（利用可能かつ人物領域と一致する場合）
+ *   2. DEIMv2 検出枠ベースのソフトフェザー楕円切り抜き（MediaPipe の読み込みタイムアウト時や、
+ *      遠景・全身黒ウェアで MediaPipe が人物を検出できなかった際の確実なフォールバック）
  *
  * レイアウトモード:
  *   - fixed: 固定カメラ撮影向け。最初のフレームを背景にして元座標のまま重ねる。
@@ -10,15 +15,24 @@
  *     カメラ移動で人物が1か所に重なりすぎるのを防ぐ。
  */
 
+import type { PoseLandmarker } from '@mediapipe/tasks-vision';
 import type { LandmarkPoint, MotionPhotoOptions } from '../types';
-import { detectSkierPoseOnCanvas, getPoseLandmarker, seekVideoTo } from './poseEngine';
+import {
+  detectSkierPoseOnCanvas,
+  getPoseLandmarker,
+  loadAnalysisVideoElement,
+  seekVideoTo,
+} from './poseEngine';
 import { POSE_INDEX } from './skiMetrics';
 import type { DetectedBox } from './topDownPose';
 
 /** Motion Photo の最大長辺ピクセル数（スマホの Canvas メモリ上限を考慮）。 */
 const MOTION_PHOTO_MAX_DIM = 1280;
 
-/** 骨格オーバーレイ描画で結ぶ関節ペア（体幹・四肢に加えて RTMPose WholeBody の足先も含む）。 */
+/** MediaPipe 切り抜きモデルの読み込み上限時間（ms）。超過時は DEIMv2 枠切り抜きで続行する。 */
+const MEDIAPIPE_LOAD_TIMEOUT_MS = 10000;
+
+/** 骨格オーバーレイ描画で結ぶ関節ペア（体幹・四肢に加えて RTMPose Body7-Halpe26 の足先も含む）。 */
 export const SKELETON_EDGES: ReadonlyArray<readonly [number, number]> = [
   [11, 12],
   [11, 13],
@@ -53,188 +67,277 @@ export interface MotionPhotoResult {
 }
 
 /**
+ * 補助用の MediaPipe PoseLandmarker をタイムアウト付きで取得する。
+ * ネットワーク遮断や WebGL 非対応端末で永久待機しないよう、失敗時は null を返す。
+ */
+async function tryGetSegmentationLandmarker(): Promise<PoseLandmarker | null> {
+  let timerId: number | undefined;
+  try {
+    const timeout = new Promise<null>((resolve) => {
+      timerId = window.setTimeout(() => resolve(null), MEDIAPIPE_LOAD_TIMEOUT_MS);
+    });
+    return await Promise.race([getPoseLandmarker('lite', true), timeout]);
+  } catch {
+    return null;
+  } finally {
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+    }
+  }
+}
+
+/**
  * 動画とオプションから多重露光風の Motion Photo を生成する。
  *
  * @param videoUrl ローカル動画の Blob URL
  * @param options 抽出区間・コマ数・レイアウト・軌跡表示オプション
  * @param onProgress 進捗通知コールバック（0〜100）
+ * @param signal ユーザーによる中断用 AbortSignal
  */
 export async function generateMotionPhoto(
   videoUrl: string,
   options: MotionPhotoOptions,
   onProgress?: (percent: number, message: string) => void,
+  signal?: AbortSignal,
 ): Promise<MotionPhotoResult> {
-  onProgress?.(5, '人物切り抜きモデルを読み込み中…');
-  const landmarker = await getPoseLandmarker('lite', true);
+  onProgress?.(5, '動画フレームを読み込み中…');
+  const { video, dispose: disposeVideo } = await loadAnalysisVideoElement(videoUrl, signal);
 
-  const video = document.createElement('video');
-  video.src = videoUrl;
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
+  try {
+    onProgress?.(10, '人物切り抜きモデルを準備中…');
+    const landmarker = await tryGetSegmentationLandmarker();
+    if (signal?.aborted) {
+      throw new DOMException('分解写真の生成がキャンセルされました。', 'AbortError');
+    }
 
-  await new Promise<void>((resolve, reject) => {
-    video.onloadeddata = () => resolve();
-    video.onerror = () => reject(new Error('Motion Photo 用の動画読み込みに失敗しました。'));
-  });
+    const origW = video.videoWidth || 640;
+    const origH = video.videoHeight || 360;
+    const scale = Math.min(1, MOTION_PHOTO_MAX_DIM / Math.max(origW, origH));
+    const width = Math.max(128, Math.round(origW * scale));
+    const height = Math.max(128, Math.round(origH * scale));
 
-  const origW = video.videoWidth || 640;
-  const origH = video.videoHeight || 360;
-  const scale = Math.min(1, MOTION_PHOTO_MAX_DIM / Math.max(origW, origH));
-  const width = Math.max(128, Math.round(origW * scale));
-  const height = Math.max(128, Math.round(origH * scale));
+    // 最終出力用 Canvas
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = width;
+    outCanvas.height = height;
+    const outCtx = outCanvas.getContext('2d');
 
-  // 最終出力用 Canvas
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = width;
-  outCanvas.height = height;
-  const outCtx = outCanvas.getContext('2d');
+    // 1フレーム読み込み＆切り抜き作業用 Canvas（毎フレーム使い回してメモリ節約）
+    const frameCanvas = document.createElement('canvas');
+    frameCanvas.width = width;
+    frameCanvas.height = height;
+    const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true });
 
-  // 1フレーム読み込み＆切り抜き作業用 Canvas（毎フレーム使い回してメモリ節約）
-  const frameCanvas = document.createElement('canvas');
-  frameCanvas.width = width;
-  frameCanvas.height = height;
-  const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true });
+    const cutoutCanvas = document.createElement('canvas');
+    cutoutCanvas.width = width;
+    cutoutCanvas.height = height;
+    const cutoutCtx = cutoutCanvas.getContext('2d', { willReadFrequently: true });
 
-  const cutoutCanvas = document.createElement('canvas');
-  cutoutCanvas.width = width;
-  cutoutCanvas.height = height;
-  const cutoutCtx = cutoutCanvas.getContext('2d', { willReadFrequently: true });
+    if (!outCtx || !frameCtx || !cutoutCtx) {
+      throw new Error('Motion Photo 用 Canvas を初期化できませんでした。');
+    }
 
-  if (!outCtx || !frameCtx || !cutoutCtx) {
-    throw new Error('Motion Photo 用 Canvas を初期化できませんでした。');
-  }
+    const count = Math.max(3, Math.min(12, Math.round(options.frameCount)));
+    const startSec = Math.max(0, options.startSec);
+    const endSec = Math.min(video.duration, Math.max(startSec + 0.3, options.endSec));
+    const timestamps: number[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const ratio = count === 1 ? 0 : i / (count - 1);
+      timestamps.push(startSec + (endSec - startSec) * ratio);
+    }
 
-  const count = Math.max(3, Math.min(12, Math.round(options.frameCount)));
-  const startSec = Math.max(0, options.startSec);
-  const endSec = Math.min(video.duration, Math.max(startSec + 0.3, options.endSec));
-  const timestamps: number[] = [];
-  for (let i = 0; i < count; i += 1) {
-    const ratio = count === 1 ? 0 : i / (count - 1);
-    timestamps.push(startSec + (endSec - startSec) * ratio);
-  }
+    const hipTrail: Array<{ x: number; y: number }> = [];
+    const skeletonSnapshots: Array<{ landmarks: LandmarkPoint[]; offsetX: number }> = [];
+    let prevBox: DetectedBox | null = null;
 
-  const hipTrail: Array<{ x: number; y: number }> = [];
-  const skeletonSnapshots: Array<{ landmarks: LandmarkPoint[]; offsetX: number }> = [];
-  let prevBox: DetectedBox | null = null;
-
-  for (let i = 0; i < timestamps.length; i += 1) {
-    const t = timestamps[i];
-    await seekVideoTo(video, t);
-    frameCtx.drawImage(video, 0, 0, width, height);
-
-    // 1コマ目を背景プレートとして描画する
-    if (i === 0) {
-      outCtx.drawImage(frameCanvas, 0, 0);
-      if (options.layoutMode === 'panSpread') {
-        // 追尾撮影の横展開モードでは背景を少し暗くして各コマの人物を見やすくする
-        outCtx.fillStyle = 'rgba(11, 18, 32, 0.25)';
-        outCtx.fillRect(0, 0, width, height);
+    for (let i = 0; i < timestamps.length; i += 1) {
+      if (signal?.aborted) {
+        throw new DOMException('分解写真の生成がキャンセルされました。', 'AbortError');
       }
-    }
 
-    // 骨格座標は高精度な DEIMv2 + RTMPose で推定し、切り抜きマスクのみ MediaPipe を補助利用する
-    const topDown = await detectSkierPoseOnCanvas(frameCanvas, 'full', prevBox);
-    if (topDown.box) {
-      prevBox = topDown.box;
-    }
+      onProgress?.(
+        14 + Math.round((i / timestamps.length) * 80),
+        `コマ抽出・切り抜き中 (${i + 1} / ${timestamps.length})`,
+      );
 
-    const result = landmarker.detect(frameCanvas);
-    const landmarks: LandmarkPoint[] | null =
-      topDown.landmarks ??
-      (result.landmarks && result.landmarks.length > 0 ? result.landmarks[0] : null);
-    const mask =
-      result.segmentationMasks && result.segmentationMasks.length > 0
-        ? result.segmentationMasks[0]
-        : null;
+      const t = timestamps[i];
+      await seekVideoTo(video, t, signal);
+      frameCtx.drawImage(video, 0, 0, width, height);
 
-    // 追尾撮影モードでは腰の X 座標を画面左→右へ均等配置するよう水平オフセットを計算する
-    let offsetX = 0;
-    let hipPos: { x: number; y: number } | null = null;
-    if (landmarks && landmarks.length > POSE_INDEX.RIGHT_HIP) {
-      const lh = landmarks[POSE_INDEX.LEFT_HIP];
-      const rh = landmarks[POSE_INDEX.RIGHT_HIP];
-      hipPos = {
-        x: ((lh.x + rh.x) * 0.5) * width,
-        y: ((lh.y + rh.y) * 0.5) * height,
-      };
-      if (options.layoutMode === 'panSpread') {
-        const margin = width * 0.12;
-        const targetX = margin + ((width - margin * 2) * i) / Math.max(1, count - 1);
-        offsetX = targetX - hipPos.x;
+      // 1コマ目を背景プレートとして描画する
+      if (i === 0) {
+        outCtx.drawImage(frameCanvas, 0, 0);
+        if (options.layoutMode === 'panSpread') {
+          // 追尾撮影の横展開モードでは背景を少し暗くして各コマの人物を見やすくする
+          outCtx.fillStyle = 'rgba(11, 18, 32, 0.25)';
+          outCtx.fillRect(0, 0, width, height);
+        }
       }
-      hipTrail.push({ x: hipPos.x + offsetX, y: hipPos.y });
-      skeletonSnapshots.push({ landmarks, offsetX });
-    }
 
-    // 人物マスクを使って切り抜きを作成し、時系列順に手前へ重ねる
-    if (mask) {
-      const floatMask = mask.getAsFloat32Array();
-      applySegmentationCutout(frameCtx, cutoutCtx, width, height, floatMask, mask.width, mask.height);
-      mask.close();
+      // 高速かつ高精度な DEIMv2-N + RTMPose-M Body7 で枠と骨格を推定する
+      const topDown = await detectSkierPoseOnCanvas(frameCanvas, 'lite', prevBox);
+      if (topDown.box) {
+        prevBox = topDown.box;
+      }
+
+      // 人物切り抜きマスクのみ MediaPipe を補助利用（失敗時は枠切り抜きへフォールバック）
+      let mpLandmarks: LandmarkPoint[] | null = null;
+      let maskFloat: Float32Array | null = null;
+      let maskW = 0;
+      let maskH = 0;
+      if (landmarker) {
+        try {
+          const result = landmarker.detect(frameCanvas);
+          if (result.landmarks && result.landmarks.length > 0) {
+            mpLandmarks = result.landmarks[0];
+          }
+          if (result.segmentationMasks && result.segmentationMasks.length > 0) {
+            const mask = result.segmentationMasks[0];
+            maskFloat = new Float32Array(mask.getAsFloat32Array());
+            maskW = mask.width;
+            maskH = mask.height;
+            mask.close();
+          }
+        } catch {
+          maskFloat = null;
+        }
+      }
+
+      const landmarks: LandmarkPoint[] | null = topDown.landmarks ?? mpLandmarks;
+
+      // 追尾撮影モードでは腰（未検出時は検出枠中心）の X 座標を画面左→右へ均等配置する
+      let offsetX = 0;
+      let anchorX: number | null = null;
+      let anchorY: number | null = null;
+
+      if (landmarks && landmarks.length > POSE_INDEX.RIGHT_HIP) {
+        const lh = landmarks[POSE_INDEX.LEFT_HIP];
+        const rh = landmarks[POSE_INDEX.RIGHT_HIP];
+        if ((lh.visibility ?? 0) >= 0.25 && (rh.visibility ?? 0) >= 0.25) {
+          anchorX = ((lh.x + rh.x) * 0.5) * width;
+          anchorY = ((lh.y + rh.y) * 0.5) * height;
+        }
+      }
+      if ((anchorX === null || anchorY === null) && topDown.box) {
+        anchorX = (topDown.box.x1 + topDown.box.x2) * 0.5;
+        anchorY = (topDown.box.y1 + topDown.box.y2) * 0.5;
+      }
+
+      if (anchorX !== null && anchorY !== null) {
+        if (options.layoutMode === 'panSpread') {
+          const margin = width * 0.12;
+          const targetX = margin + ((width - margin * 2) * i) / Math.max(1, count - 1);
+          offsetX = targetX - anchorX;
+        }
+        hipTrail.push({ x: anchorX + offsetX, y: anchorY });
+        if (landmarks) {
+          skeletonSnapshots.push({ landmarks, offsetX });
+        }
+      }
 
       // 古いコマほどやや透過させ、最新コマをくっきり見せることで動きの方向が直感的にわかる
-      const alpha = 0.58 + (0.42 * i) / Math.max(1, count - 1);
-      outCtx.save();
-      outCtx.globalAlpha = alpha;
-      outCtx.drawImage(cutoutCanvas, offsetX, 0);
-      outCtx.restore();
-    } else if (i > 0) {
-      // マスクが得られない端末向けフォールバック: 軽い半透明合成
-      outCtx.save();
-      outCtx.globalAlpha = 0.28;
-      outCtx.drawImage(frameCanvas, offsetX, 0);
-      outCtx.restore();
+      const alpha = 0.62 + (0.38 * i) / Math.max(1, count - 1);
+
+      if (maskFloat && maskW > 0 && maskH > 0) {
+        applySegmentationCutout(frameCtx, cutoutCtx, width, height, maskFloat, maskW, maskH);
+        outCtx.save();
+        outCtx.globalAlpha = alpha;
+        outCtx.drawImage(cutoutCanvas, offsetX, 0);
+        outCtx.restore();
+      } else if (topDown.box) {
+        // MediaPipe がスキーヤーを切り抜けなかった場合は DEIMv2 検出枠のソフトフェザー楕円で切り抜く
+        applyFeatheredBoxCutout(frameCanvas, cutoutCtx, width, height, topDown.box);
+        outCtx.save();
+        outCtx.globalAlpha = alpha;
+        outCtx.drawImage(cutoutCanvas, offsetX, 0);
+        outCtx.restore();
+      } else if (i > 0) {
+        outCtx.save();
+        outCtx.globalAlpha = 0.28;
+        outCtx.drawImage(frameCanvas, offsetX, 0);
+        outCtx.restore();
+      }
+
+      onProgress?.(
+        15 + Math.round(((i + 1) / timestamps.length) * 80),
+        `コマ合成完了 (${i + 1} / ${timestamps.length})`,
+      );
+      await new Promise<void>((r) => window.setTimeout(r, 0));
     }
 
-    onProgress?.(
-      15 + Math.round(((i + 1) / timestamps.length) * 80),
-      `コマ合成中 (${i + 1} / ${timestamps.length})`,
-    );
-    await new Promise<void>((r) => window.setTimeout(r, 0));
-  }
-
-  // 重心軌跡ラインの重ね描き
-  if (options.showTrajectory && hipTrail.length >= 2) {
-    outCtx.save();
-    outCtx.strokeStyle = '#38bdf8';
-    outCtx.lineWidth = Math.max(2.5, width / 260);
-    outCtx.lineCap = 'round';
-    outCtx.lineJoin = 'round';
-    outCtx.beginPath();
-    outCtx.moveTo(hipTrail[0].x, hipTrail[0].y);
-    for (let i = 1; i < hipTrail.length; i += 1) {
-      outCtx.lineTo(hipTrail[i].x, hipTrail[i].y);
-    }
-    outCtx.stroke();
-
-    for (let i = 0; i < hipTrail.length; i += 1) {
-      outCtx.fillStyle = i === hipTrail.length - 1 ? '#34d399' : '#f8fafc';
+    // 重心軌跡ラインの重ね描き
+    if (options.showTrajectory && hipTrail.length >= 2) {
+      outCtx.save();
+      outCtx.strokeStyle = '#38bdf8';
+      outCtx.lineWidth = Math.max(2.5, width / 260);
+      outCtx.lineCap = 'round';
+      outCtx.lineJoin = 'round';
       outCtx.beginPath();
-      outCtx.arc(hipTrail[i].x, hipTrail[i].y, Math.max(4, width / 180), 0, Math.PI * 2);
-      outCtx.fill();
+      outCtx.moveTo(hipTrail[0].x, hipTrail[0].y);
+      for (let i = 1; i < hipTrail.length; i += 1) {
+        outCtx.lineTo(hipTrail[i].x, hipTrail[i].y);
+      }
+      outCtx.stroke();
+
+      for (let i = 0; i < hipTrail.length; i += 1) {
+        outCtx.fillStyle = i === hipTrail.length - 1 ? '#34d399' : '#f8fafc';
+        outCtx.beginPath();
+        outCtx.arc(hipTrail[i].x, hipTrail[i].y, Math.max(4, width / 180), 0, Math.PI * 2);
+        outCtx.fill();
+      }
+      outCtx.restore();
     }
-    outCtx.restore();
-  }
 
-  // 各コマの骨格ライン重ね描き（オプション）
-  if (options.showSkeleton) {
-    for (let s = 0; s < skeletonSnapshots.length; s += 1) {
-      const { landmarks, offsetX } = skeletonSnapshots[s];
-      drawSkeletonOnCanvas(outCtx, landmarks, width, height, offsetX, 0.72);
+    // 各コマの骨格ライン重ね描き（オプション）
+    if (options.showSkeleton) {
+      for (let s = 0; s < skeletonSnapshots.length; s += 1) {
+        const { landmarks, offsetX } = skeletonSnapshots[s];
+        drawSkeletonOnCanvas(outCtx, landmarks, width, height, offsetX, 0.72);
+      }
     }
+
+    onProgress?.(100, 'Motion Photo 完成');
+    return {
+      dataUrl: outCanvas.toDataURL('image/png'),
+      width,
+      height,
+      compositedCount: timestamps.length,
+    };
+  } finally {
+    disposeVideo();
   }
+}
 
-  video.removeAttribute('src');
-  video.load();
+/**
+ * DEIMv2 検出枠の周囲をソフトフェザー付き楕円で切り抜くフォールバック処理。
+ * MediaPipe セグメンテーションが使えない端末や遠景スキーヤーでも人物コマを合成できる。
+ */
+function applyFeatheredBoxCutout(
+  frameCanvas: HTMLCanvasElement,
+  dstCtx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  box: DetectedBox,
+): void {
+  dstCtx.clearRect(0, 0, width, height);
+  const cx = (box.x1 + box.x2) * 0.5;
+  const cy = (box.y1 + box.y2) * 0.5;
+  const rx = Math.max(16, (box.x2 - box.x1) * 0.68);
+  const ry = Math.max(16, (box.y2 - box.y1) * 0.65);
 
-  onProgress?.(100, 'Motion Photo 完成');
-  return {
-    dataUrl: outCanvas.toDataURL('image/png'),
-    width,
-    height,
-    compositedCount: timestamps.length,
-  };
+  dstCtx.save();
+  dstCtx.drawImage(frameCanvas, 0, 0);
+  dstCtx.globalCompositeOperation = 'destination-in';
+  dstCtx.translate(cx, cy);
+  dstCtx.scale(rx, ry);
+  const grad = dstCtx.createRadialGradient(0, 0, 0.62, 0, 0, 1.0);
+  grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  dstCtx.fillStyle = grad;
+  dstCtx.beginPath();
+  dstCtx.arc(0, 0, 1.0, 0, Math.PI * 2);
+  dstCtx.fill();
+  dstCtx.restore();
 }
 
 /**
@@ -302,7 +405,7 @@ export function drawSkeletonOnCanvas(
     const a = landmarks[startIdx];
     const b = landmarks[endIdx];
     if (!a || !b) continue;
-    if ((a.visibility ?? 1) < 0.3 || (b.visibility ?? 1) < 0.3) continue;
+    if ((a.visibility ?? 1) < 0.25 || (b.visibility ?? 1) < 0.25) continue;
     ctx.beginPath();
     ctx.moveTo(a.x * width + offsetX, a.y * height);
     ctx.lineTo(b.x * width + offsetX, b.y * height);
@@ -313,7 +416,7 @@ export function drawSkeletonOnCanvas(
   const r = Math.max(2, (width / 200) * safeScale);
   for (const idx of Object.values(POSE_INDEX)) {
     const p = landmarks[idx];
-    if (!p || (p.visibility ?? 1) < 0.3) continue;
+    if (!p || (p.visibility ?? 1) < 0.25) continue;
     ctx.beginPath();
     ctx.arc(p.x * width + offsetX, p.y * height, r, 0, Math.PI * 2);
     ctx.fill();

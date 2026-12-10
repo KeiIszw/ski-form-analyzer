@@ -261,6 +261,89 @@ select {
   display: none;
 }
 
+/* 動画＋縦型内傾角ゲージの横並びレイアウト */
+.video-with-gauge {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 136px;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.vertical-gauge-panel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 6px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 200px;
+  max-height: 62dvh;
+  overflow: hidden;
+  user-select: none;
+}
+
+.vertical-gauge-header {
+  text-align: center;
+  line-height: 1.25;
+}
+
+.vertical-gauge-title {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.vertical-gauge-value {
+  font-size: 0.94rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+}
+
+.vertical-gauge-value.left {
+  color: var(--accent);
+}
+
+.vertical-gauge-value.right {
+  color: var(--emerald);
+}
+
+.vertical-gauge-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.66rem;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.vertical-gauge-svg-wrap {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  position: relative;
+}
+
+.vertical-gauge-footer {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.64rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  padding: 0 2px;
+}
+
+@media (max-width: 560px) {
+  .video-with-gauge {
+    grid-template-columns: minmax(0, 1fr) 96px;
+    gap: 6px;
+  }
+
+  .vertical-gauge-value {
+    font-size: 0.82rem;
+  }
+}
+
 /* 動画＋オーバーレイ Canvas ステージ */
 .video-stage {
   position: relative;

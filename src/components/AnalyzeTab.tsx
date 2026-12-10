@@ -304,75 +304,87 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           </label>
         ) : (
           <>
-            <div className="video-stage">
-              <div
-                ref={viewportRef}
-                className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
-                style={
-                  videoAspect
-                    ? {
-                        width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
-                        aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
-                      }
-                    : undefined
-                }
-                onClick={handleViewportClick}
-                title={
-                  centerTrack && trackingCamera.length > 0
-                    ? undefined
-                    : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
-                }
-              >
+            <div className={currentRun ? 'video-with-gauge' : undefined}>
+              <div className="video-stage">
                 <div
-                  className="video-track-layer"
+                  ref={viewportRef}
+                  className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
                   style={
-                    activeViewport.scale > 1.001
+                    videoAspect
                       ? {
-                          transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
+                          width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
+                          aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
                         }
                       : undefined
                   }
+                  onClick={handleViewportClick}
+                  title={
+                    centerTrack && trackingCamera.length > 0
+                      ? undefined
+                      : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
+                  }
                 >
-                  <video
-                    key={videoUrl}
-                    ref={videoRef}
-                    src={videoUrl}
-                    playsInline
-                    muted
-                    preload="auto"
-                    onLoadedMetadata={handleLoadedMetadata}
-                    onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
-                    onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
-                    onPlay={() => setIsPlaying(true)}
-                    onPause={() => setIsPlaying(false)}
-                  />
-                  <canvas ref={overlayCanvasRef} />
+                  <div
+                    className="video-track-layer"
+                    style={
+                      activeViewport.scale > 1.001
+                        ? {
+                            transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
+                          }
+                        : undefined
+                    }
+                  >
+                    <video
+                      key={videoUrl}
+                      ref={videoRef}
+                      src={videoUrl}
+                      playsInline
+                      muted
+                      preload="auto"
+                      onLoadedMetadata={handleLoadedMetadata}
+                      onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                      onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                    />
+                    <canvas ref={overlayCanvasRef} />
+                  </div>
+
+                  {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
+                    <div
+                      className="target-reticle"
+                      style={{
+                        left: `${targetPoint.x * 100}%`,
+                        top: `${targetPoint.y * 100}%`,
+                      }}
+                    />
+                  )}
                 </div>
 
-                {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
-                  <div
-                    className="target-reticle"
-                    style={{
-                      left: `${targetPoint.x * 100}%`,
-                      top: `${targetPoint.y * 100}%`,
-                    }}
-                  />
+                {(activeFrame?.detected || activeViewport.scale > 1.02) && (
+                  <div className="hud-overlay">
+                    {activeViewport.scale > 1.02 && (
+                      <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
+                    )}
+                    {activeFrame?.detected && (
+                      <>
+                        <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
+                        <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
+                        <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
+                      </>
+                    )}
+                  </div>
                 )}
               </div>
 
-              {(activeFrame?.detected || activeViewport.scale > 1.02) && (
-                <div className="hud-overlay">
-                  {activeViewport.scale > 1.02 && (
-                    <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
-                  )}
-                  {activeFrame?.detected && (
-                    <>
-                      <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
-                      <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                      <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
-                    </>
-                  )}
-                </div>
+              {currentRun && (
+                <VerticalInclinationGauge
+                  frames={currentRun.frames}
+                  turns={currentRun.turns}
+                  currentTimeSec={currentTimeSec}
+                  currentInclinationDeg={activeFrame?.detected ? activeFrame.bodyInclinationDeg : null}
+                  onSeek={seekTo}
+                />
               )}
             </div>
 
@@ -622,23 +634,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
             </div>
           </div>
 
-          <div className="card">
-            <div className="card-title">
-              <span>3. 内傾角タイムライン（タップでシーク）</span>
-              <span className="muted">上: 右傾き / 下: 左傾き</span>
-            </div>
-            <InclinationChart
-              frames={currentRun.frames}
-              turns={currentRun.turns}
-              currentTimeSec={currentTimeSec}
-              onSeek={seekTo}
-            />
-          </div>
-
           {currentRun.turns.length > 0 && (
             <div className="card">
               <div className="card-title">
-                <span>4. 検出ターン一覧（{currentRun.turns.length} ターン）</span>
+                <span>3. 検出ターン一覧（{currentRun.turns.length} ターン）</span>
               </div>
               <div className="turn-grid">
                 {currentRun.turns.map((turn) => (
@@ -679,7 +678,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
           <div className="card">
             <div className="card-title">
-              <span>5. 優先改善ポイント & 雪上ドリル</span>
+              <span>4. 優先改善ポイント & 雪上ドリル</span>
             </div>
             <div className="coaching-list">
               {currentRun.coaching.map((item, idx) => (
@@ -701,75 +700,164 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 };
 
 /**
- * 内傾角の時系列波形を SVG で描画する軽量グラフ。
- * クリック／タップ位置に対応する秒数へ動画をシークできる。
+ * 動画の横に並べて表示する縦型の内傾角ゲージ／タイムライン。
+ *
+ * 縦軸を時間（上=開始、下=終了）、横軸を内傾角（左=左傾き、中央=0°、右=右傾き）に取ることで、
+ * ゲレンデを滑り降りる S 字シュプールと同じ直感的な向きでフォーム変化を確認できる。
+ * 縦方向の任意位置をクリック／タップするとその時刻へシークする。
  */
-const InclinationChart: React.FC<{
+const VerticalInclinationGauge: React.FC<{
   frames: FrameMetrics[];
   turns: TurnSegment[];
   currentTimeSec: number;
+  currentInclinationDeg: number | null;
   onSeek: (sec: number) => void;
-}> = ({ frames, turns, currentTimeSec, onSeek }) => {
+}> = ({ frames, turns, currentTimeSec, currentInclinationDeg, onSeek }) => {
   if (frames.length < 2) {
-    return <div className="muted">グラフ表示に十分なフレームがありません。</div>;
+    return (
+      <div className="vertical-gauge-panel">
+        <div className="vertical-gauge-header">
+          <div className="vertical-gauge-title">内傾角</div>
+          <div className="muted">--</div>
+        </div>
+      </div>
+    );
   }
 
-  const width = 640;
-  const height = 160;
-  const padX = 12;
-  const padY = 14;
+  const width = 120;
+  const height = 360;
+  const padX = 10;
+  const padY = 8;
   const minT = frames[0].timeSec;
   const maxT = Math.max(minT + 0.1, frames[frames.length - 1].timeSec);
+  const detectedFrames = frames.filter((f) => f.detected);
   const maxAbsDeg = Math.max(
-    30,
-    ...frames.filter((f) => f.detected).map((f) => Math.abs(f.bodyInclinationDeg)),
+    35,
+    ...detectedFrames.map((f) => Math.abs(f.bodyInclinationDeg)),
   );
 
-  const toX = (t: number) => padX + ((t - minT) / (maxT - minT)) * (width - padX * 2);
-  const toY = (deg: number) =>
-    height / 2 - (deg / maxAbsDeg) * (height / 2 - padY);
+  // 横軸: 中央が 0°、左が負（左傾き）、右が正（右傾き）
+  const toX = (deg: number) => width / 2 + (deg / maxAbsDeg) * (width / 2 - padX);
+  // 縦軸: 上が開始時刻、下が終了時刻
+  const toY = (t: number) => padY + ((t - minT) / (maxT - minT)) * (height - padY * 2);
 
-  const pathD = frames
-    .filter((f) => f.detected)
-    .map((f, idx) => `${idx === 0 ? 'M' : 'L'} ${toX(f.timeSec).toFixed(1)} ${toY(f.bodyInclinationDeg).toFixed(1)}`)
+  const pathD = detectedFrames
+    .map(
+      (f, idx) =>
+        `${idx === 0 ? 'M' : 'L'} ${toX(f.bodyInclinationDeg).toFixed(1)} ${toY(f.timeSec).toFixed(1)}`,
+    )
     .join(' ');
 
-  const cursorX = toX(Math.max(minT, Math.min(maxT, currentTimeSec)));
+  const clampedTime = Math.max(minT, Math.min(maxT, currentTimeSec));
+  const cursorY = toY(clampedTime);
+  const cursorX =
+    currentInclinationDeg !== null ? toX(currentInclinationDeg) : width / 2;
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     onSeek(minT + ratio * (maxT - minT));
   };
 
+  const dirClass =
+    currentInclinationDeg === null
+      ? ''
+      : currentInclinationDeg < -2
+        ? 'left'
+        : currentInclinationDeg > 2
+          ? 'right'
+          : '';
+  const valueLabel =
+    currentInclinationDeg === null
+      ? '--°'
+      : currentInclinationDeg < -0.5
+        ? `左 ${Math.abs(currentInclinationDeg).toFixed(1)}°`
+        : currentInclinationDeg > 0.5
+          ? `右 ${currentInclinationDeg.toFixed(1)}°`
+          : '0.0°';
+
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      style={{ width: '100%', height: 'auto', display: 'block', cursor: 'pointer' }}
-      onClick={handleSvgClick}
-      role="img"
-      aria-label="内傾角の時系列グラフ"
-    >
-      {turns.map((turn) => (
-        <rect
-          key={turn.id}
-          x={toX(turn.startSec)}
-          y={padY}
-          width={Math.max(2, toX(turn.endSec) - toX(turn.startSec))}
-          height={height - padY * 2}
-          fill={turn.direction === 'left' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(52, 211, 153, 0.12)'}
-        />
-      ))}
-      <line
-        x1={padX}
-        y1={height / 2}
-        x2={width - padX}
-        y2={height / 2}
-        stroke="rgba(148, 163, 184, 0.35)"
-        strokeDasharray="4 4"
-      />
-      <path d={pathD} fill="none" stroke="#38bdf8" strokeWidth={2.5} strokeLinejoin="round" />
-      <line x1={cursorX} y1={padY} x2={cursorX} y2={height - padY} stroke="#fbbf24" strokeWidth={2} />
-    </svg>
+    <div className="vertical-gauge-panel">
+      <div className="vertical-gauge-header">
+        <div className="vertical-gauge-title">内傾角ゲージ</div>
+        <div className={`vertical-gauge-value ${dirClass}`}>{valueLabel}</div>
+      </div>
+
+      <div className="vertical-gauge-axis">
+        <span>←左</span>
+        <span>0°</span>
+        <span>右→</span>
+      </div>
+
+      <div className="vertical-gauge-svg-wrap">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          preserveAspectRatio="none"
+          style={{ width: '100%', height: '100%', display: 'block', cursor: 'pointer' }}
+          onClick={handleSvgClick}
+          role="img"
+          aria-label="縦型内傾角ゲージ（タップでシーク）"
+        >
+          {turns.map((turn) => (
+            <rect
+              key={turn.id}
+              x={padX}
+              y={toY(turn.startSec)}
+              width={width - padX * 2}
+              height={Math.max(2, toY(turn.endSec) - toY(turn.startSec))}
+              fill={
+                turn.direction === 'left'
+                  ? 'rgba(56, 189, 248, 0.14)'
+                  : 'rgba(52, 211, 153, 0.14)'
+              }
+            />
+          ))}
+
+          {/* 補助目盛（±25°） */}
+          {[-25, 25].map((deg) => (
+            <line
+              key={deg}
+              x1={toX(deg)}
+              y1={padY}
+              x2={toX(deg)}
+              y2={height - padY}
+              stroke="rgba(148, 163, 184, 0.18)"
+              strokeDasharray="2 4"
+            />
+          ))}
+
+          {/* 中央 0° 基準線 */}
+          <line
+            x1={width / 2}
+            y1={padY}
+            x2={width / 2}
+            y2={height - padY}
+            stroke="rgba(148, 163, 184, 0.45)"
+            strokeDasharray="4 4"
+          />
+
+          {/* 内傾角の縦波形（上から下へ滑走軌跡） */}
+          <path d={pathD} fill="none" stroke="#38bdf8" strokeWidth={2.5} strokeLinejoin="round" />
+
+          {/* 現在再生位置の横カーソルとマーカー */}
+          <line
+            x1={padX}
+            y1={cursorY}
+            x2={width - padX}
+            y2={cursorY}
+            stroke="#fbbf24"
+            strokeWidth={2}
+          />
+          {currentInclinationDeg !== null && (
+            <circle cx={cursorX} cy={cursorY} r={4.5} fill="#fbbf24" stroke="#0b1220" strokeWidth={1.5} />
+          )}
+        </svg>
+      </div>
+
+      <div className="vertical-gauge-footer">
+        <span>{minT.toFixed(1)}s</span>
+        <span>{maxT.toFixed(1)}s</span>
+      </div>
+    </div>
   );
 };

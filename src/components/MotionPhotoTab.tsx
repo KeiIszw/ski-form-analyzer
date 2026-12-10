@@ -5,7 +5,7 @@
  * 重心軌跡・骨格ラインの可視化と PNG 保存を提供する。
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { AnalyzedRun, MotionPhotoOptions } from '../types';
 import { generateMotionPhoto, type MotionPhotoResult } from '../lib/motionPhoto';
 
@@ -30,11 +30,21 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
   const [showTrajectory, setShowTrajectory] = useState(true);
   const [showSkeleton, setShowSkeleton] = useState(false);
 
+  const abortRef = useRef<AbortController | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressMsg, setProgressMsg] = useState('');
   const [result, setResult] = useState<MotionPhotoResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // 動画切り替え時に実行中の生成を安全に中断し結果をリセットする
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsGenerating(false);
+    setResult(null);
+    setErrorMsg(null);
+  }, [videoUrl]);
 
   useEffect(() => {
     if (presetRange) {
@@ -51,6 +61,10 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
 
   const handleGenerate = async () => {
     if (!videoUrl) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setErrorMsg(null);
     setIsGenerating(true);
     setProgressPct(5);
@@ -66,18 +80,36 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
     };
 
     try {
-      const output = await generateMotionPhoto(videoUrl, options, (pct, msg) => {
-        setProgressPct(pct);
-        setProgressMsg(msg);
-      });
-      setResult(output);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Motion Photo の生成中にエラーが発生しました。',
+      const output = await generateMotionPhoto(
+        videoUrl,
+        options,
+        (pct, msg) => {
+          if (!controller.signal.aborted) {
+            setProgressPct(pct);
+            setProgressMsg(msg);
+          }
+        },
+        controller.signal,
       );
+      if (!controller.signal.aborted) {
+        setResult(output);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted && (err as Error).name !== 'AbortError') {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Motion Photo の生成中にエラーが発生しました。',
+        );
+      }
     } finally {
-      setIsGenerating(false);
+      if (abortRef.current === controller) {
+        setIsGenerating(false);
+        abortRef.current = null;
+      }
     }
+  };
+
+  const handleCancel = () => {
+    abortRef.current?.abort();
   };
 
   if (!videoUrl) {
@@ -195,6 +227,11 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
           >
             {isGenerating ? '合成中…' : 'Motion Photo を生成'}
           </button>
+          {isGenerating && (
+            <button type="button" className="btn btn-danger" onClick={handleCancel}>
+              中止
+            </button>
+          )}
         </div>
 
         {isGenerating && (

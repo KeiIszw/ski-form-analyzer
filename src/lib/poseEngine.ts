@@ -725,7 +725,7 @@ export async function seekVideoTo(
  * Safari / モバイルブラウザでは DOM に未接続の `<video>` に `src` を差し替えた際、
  * `loadeddata` が発火せず永久待機になることがあるため、画面外へ一時マウントし `load()` とタイムアウトを明示する。
  */
-async function loadAnalysisVideoElement(
+export async function loadAnalysisVideoElement(
   videoUrl: string,
   signal?: AbortSignal,
 ): Promise<{ video: HTMLVideoElement; dispose: () => void }> {
