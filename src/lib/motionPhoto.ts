@@ -279,6 +279,8 @@ function applySegmentationCutout(
 
 /**
  * 任意の Canvas に33関節の骨格ラインを描画する共通ヘルパー。
+ *
+ * @param lineScale 追尾ズーム時に線が太くなりすぎないよう補正する係数（例: `1 / zoomScale`）
  */
 export function drawSkeletonOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -287,11 +289,13 @@ export function drawSkeletonOnCanvas(
   height: number,
   offsetX = 0,
   alpha = 0.9,
+  lineScale = 1,
 ): void {
+  const safeScale = Math.max(0.22, Math.min(1, lineScale));
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = Math.max(2, width / 260);
+  ctx.lineWidth = Math.max(1.4, (width / 260) * safeScale);
   ctx.lineCap = 'round';
 
   for (const [startIdx, endIdx] of SKELETON_EDGES) {
@@ -306,7 +310,7 @@ export function drawSkeletonOnCanvas(
   }
 
   ctx.fillStyle = '#34d399';
-  const r = Math.max(3, width / 200);
+  const r = Math.max(2, (width / 200) * safeScale);
   for (const idx of Object.values(POSE_INDEX)) {
     const p = landmarks[idx];
     if (!p || (p.visibility ?? 1) < 0.3) continue;

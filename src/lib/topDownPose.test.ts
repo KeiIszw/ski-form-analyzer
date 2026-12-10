@@ -10,9 +10,12 @@ import {
   RTMPOSE_INPUT_HEIGHT,
   RTMPOSE_INPUT_WIDTH,
   computeBoxIoU,
+  computeInitialTapRoi,
   computeRtmposeCropSpec,
+  computeTrackingRoi,
   mapCocoWholeBody133ToLandmarks33,
   parseDeimv2BodyBoxes,
+  parseDeimv2BodyBoxesInRoi,
   rgbaToDeimv2BgrTensor,
   rgbaToRtmposeRgbTensor,
   selectTargetSkierBox,
@@ -114,5 +117,43 @@ describe('tensor preprocessors & landmark mapping', () => {
     expect(landmarks[POSE_INDEX.RIGHT_ANKLE].y).toBeCloseTo(270 / 500, 5);
     expect(landmarks[31].x).toBeCloseTo(130 / 1000, 5);
     expect(landmarks[31].y).toBeCloseTo(290 / 500, 5);
+  });
+});
+
+describe('tracking ROI & initial tap lock-on', () => {
+  it('遠景スキーヤーの周辺を中央トリミングした追尾 ROI を算出し、ROI 出力を元座標へ復元する', () => {
+    const prev = { x1: 900, y1: 450, x2: 980, y2: 600, score: 0.85 };
+    const roi = computeTrackingRoi(prev, 1920, 1080);
+    expect(roi).not.toBeNull();
+    // 150 * 3.2 = 480px 四方の ROI が (940, 525) を中心に生成される
+    expect(roi!.width).toBeCloseTo(480, 1);
+    expect(roi!.height).toBeCloseTo(480, 1);
+    expect(roi!.x + roi!.width * 0.5).toBeCloseTo(940, 1);
+    expect(roi!.y + roi!.height * 0.5).toBeCloseTo(525, 1);
+
+    // ROI 内の正規化 (0.4, 0.3)-(0.6, 0.7) が元動画ピクセルへ正確に復元される
+    const raw = new Float32Array([0, 0.4, 0.3, 0.6, 0.7, 0.91]);
+    const restored = parseDeimv2BodyBoxesInRoi(raw, 1, roi!, 0.3);
+    expect(restored).toHaveLength(1);
+    expect(restored[0].x1).toBeCloseTo(roi!.x + 0.4 * roi!.width, 3);
+    expect(restored[0].y1).toBeCloseTo(roi!.y + 0.3 * roi!.height, 3);
+  });
+
+  it('被写体が画面の大部分を占める近景では ROI を作らず全画面検出に委ねる', () => {
+    const closeSkier = { x1: 200, y1: 100, x2: 800, y2: 950, score: 0.9 };
+    expect(computeTrackingRoi(closeSkier, 1000, 1000)).toBeNull();
+  });
+
+  it('初期タップ位置の ROI 生成とタップ位置に最も近いスキーヤーのロックオンを行う', () => {
+    const tap = { x: 0.2, y: 0.5 };
+    const roi = computeInitialTapRoi(tap, 1920, 1080);
+    expect(roi).not.toBeNull();
+    expect(roi!.x).toBeGreaterThanOrEqual(0);
+    expect(roi!.y).toBeGreaterThanOrEqual(0);
+
+    const leftSkier = { x1: 350, y1: 450, x2: 430, y2: 610, score: 0.72 };
+    const centerSkier = { x1: 900, y1: 400, x2: 1040, y2: 680, score: 0.96 };
+    const picked = selectTargetSkierBox([centerSkier, leftSkier], null, 1920, 1080, tap);
+    expect(picked).toEqual(leftSkier);
   });
 });

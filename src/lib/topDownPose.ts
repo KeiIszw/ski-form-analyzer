@@ -117,20 +117,27 @@ const COCO_WHOLEBODY_TO_MP33: ReadonlyArray<readonly [number, number]> = [
   [20, 32], // right_big_toe -> right_foot_index
 ];
 
+/** 追尾 ROI 窓を人物サイズの何倍に設定するか（高速ターンでもフレームアウトしにくい余裕係数）。 */
+const TRACKING_ROI_SCALE_FACTOR = 3.2;
+
+/** 追尾 ROI の最小辺長（px）。近すぎて手足・ストックが切れないよう下限を設ける。 */
+const TRACKING_ROI_MIN_PX = 280;
+
+/** ROI が画面のこの割合以上を覆う場合は、クロップの利得が薄いため全画面検出を使う。 */
+const TRACKING_ROI_FULLFRAME_RATIO = 0.78;
+
 /**
- * DEIMv2-Wholebody34 の出力配列から全身（classId=0）バウンディングボックスを抽出する。
+ * DEIMv2-Wholebody34 の出力配列から、指定 ROI 内の全身（classId=0）枠を元動画ピクセル座標へ復元して抽出する。
  *
  * @param outputData `label_xyxy_score` のフラット配列（長さ `numQueries * 6`）
  * @param numQueries クエリ数（Atto/Pico は 340）
- * @param origWidth 元動画の幅（px）
- * @param origHeight 元動画の高さ（px）
+ * @param roi 検出器へ入力した元画像上の切り出し領域（全画面時は `{ x: 0, y: 0, width: origW, height: origH }`）
  * @param scoreThreshold 採用する最低信頼度（雪煙や遠景での取りこぼしを抑えるため既定 0.30）
  */
-export function parseDeimv2BodyBoxes(
+export function parseDeimv2BodyBoxesInRoi(
   outputData: ArrayLike<number>,
   numQueries: number,
-  origWidth: number,
-  origHeight: number,
+  roi: PixelRect,
   scoreThreshold = 0.3,
 ): DetectedBox[] {
   const boxes: DetectedBox[] = [];
@@ -144,10 +151,10 @@ export function parseDeimv2BodyBoxes(
       continue;
     }
 
-    const x1 = Math.max(0, Math.min(1, outputData[base + 1])) * origWidth;
-    const y1 = Math.max(0, Math.min(1, outputData[base + 2])) * origHeight;
-    const x2 = Math.max(0, Math.min(1, outputData[base + 3])) * origWidth;
-    const y2 = Math.max(0, Math.min(1, outputData[base + 4])) * origHeight;
+    const x1 = roi.x + Math.max(0, Math.min(1, outputData[base + 1])) * roi.width;
+    const y1 = roi.y + Math.max(0, Math.min(1, outputData[base + 2])) * roi.height;
+    const x2 = roi.x + Math.max(0, Math.min(1, outputData[base + 3])) * roi.width;
+    const y2 = roi.y + Math.max(0, Math.min(1, outputData[base + 4])) * roi.height;
 
     // 4px 未満の極小・潰れたノイズ枠を除外する
     if (x2 - x1 < 4 || y2 - y1 < 4) {
@@ -158,6 +165,91 @@ export function parseDeimv2BodyBoxes(
   }
 
   return boxes;
+}
+
+/**
+ * 全画面入力時の DEIMv2-Wholebody34 出力から全身（classId=0）バウンディングボックスを抽出する。
+ */
+export function parseDeimv2BodyBoxes(
+  outputData: ArrayLike<number>,
+  numQueries: number,
+  origWidth: number,
+  origHeight: number,
+  scoreThreshold = 0.3,
+): DetectedBox[] {
+  return parseDeimv2BodyBoxesInRoi(
+    outputData,
+    numQueries,
+    { x: 0, y: 0, width: origWidth, height: origHeight },
+    scoreThreshold,
+  );
+}
+
+/**
+ * 前フレームで検出したスキーヤー枠を中心に、次フレームの DEIMv2 用追尾 ROI 領域を算出する。
+ *
+ * 遠景スキーヤーを元解像度から拡大して DEIMv2 に渡すことで、1段目の検出漏れと枠ブレを抑える。
+ * ROI が画面全体の 78% 以上を占めるほど被写体が大きい場合は `null` を返し、全画面検出に委ねる。
+ */
+export function computeTrackingRoi(
+  prevBox: DetectedBox,
+  origWidth: number,
+  origHeight: number,
+): PixelRect | null {
+  const bw = Math.max(1, prevBox.x2 - prevBox.x1);
+  const bh = Math.max(1, prevBox.y2 - prevBox.y1);
+  const cx = (prevBox.x1 + prevBox.x2) * 0.5;
+  const cy = (prevBox.y1 + prevBox.y2) * 0.5;
+
+  const minSide = Math.min(origWidth, origHeight);
+  const desiredSide = Math.max(
+    Math.max(bw, bh) * TRACKING_ROI_SCALE_FACTOR,
+    minSide * 0.25,
+    TRACKING_ROI_MIN_PX,
+  );
+
+  const roiW = Math.min(origWidth, desiredSide);
+  const roiH = Math.min(origHeight, desiredSide);
+
+  if (
+    roiW >= origWidth * TRACKING_ROI_FULLFRAME_RATIO &&
+    roiH >= origHeight * TRACKING_ROI_FULLFRAME_RATIO
+  ) {
+    return null;
+  }
+
+  const x = Math.max(0, Math.min(origWidth - roiW, cx - roiW * 0.5));
+  const y = Math.max(0, Math.min(origHeight - roiH, cy - roiH * 0.5));
+  return { x, y, width: roiW, height: roiH };
+}
+
+/**
+ * ユーザーがタップ指定した初期スキーヤー位置（正規化 0〜1）を中心に、初回検出用 ROI を算出する。
+ *
+ * ゲレンデに複数人写っている引き画でも、対象スキーヤー周辺を中央トリミングして確実にロックオンする。
+ */
+export function computeInitialTapRoi(
+  tapNorm: { x: number; y: number },
+  origWidth: number,
+  origHeight: number,
+): PixelRect | null {
+  const minSide = Math.min(origWidth, origHeight);
+  const desiredSide = Math.max(minSide * 0.55, 320);
+  const roiW = Math.min(origWidth, desiredSide);
+  const roiH = Math.min(origHeight, desiredSide);
+
+  if (
+    roiW >= origWidth * TRACKING_ROI_FULLFRAME_RATIO &&
+    roiH >= origHeight * TRACKING_ROI_FULLFRAME_RATIO
+  ) {
+    return null;
+  }
+
+  const cx = Math.max(0, Math.min(1, tapNorm.x)) * origWidth;
+  const cy = Math.max(0, Math.min(1, tapNorm.y)) * origHeight;
+  const x = Math.max(0, Math.min(origWidth - roiW, cx - roiW * 0.5));
+  const y = Math.max(0, Math.min(origHeight - roiH, cy - roiH * 0.5));
+  return { x, y, width: roiW, height: roiH };
 }
 
 /** 2つのバウンディングボックスの IoU（0〜1）を計算する。 */
@@ -180,7 +272,8 @@ export function computeBoxIoU(a: DetectedBox, b: DetectedBox): number {
 /**
  * 複数人写っているゲレンデ映像から、解析対象の主スキーヤー枠を1つ選択する。
  *
- * - 初回フレーム（`prevBox === null`）: 画面中央付近かつ一定面積を持つ高信頼人物を優先する。
+ * - タップ指定あり＆初回フレーム: タップ座標を含む枠・最も近い枠を最優先でロックオンする。
+ * - タップ指定なし＆初回フレーム: 画面中央付近かつ一定面積を持つ高信頼人物を優先する。
  * - 追跡中フレーム: 前フレーム枠との IoU・中心距離・サイズ連続性を重視し、
  *   背景の他スキーヤーやリフト支柱への誤乗り換えを防ぐ。
  */
@@ -189,14 +282,35 @@ export function selectTargetSkierBox(
   prevBox: DetectedBox | null,
   origWidth: number,
   origHeight: number,
+  targetHintNorm?: { x: number; y: number } | null,
 ): DetectedBox | null {
   if (boxes.length === 0) return null;
-  if (boxes.length === 1 && !prevBox) return boxes[0];
+  if (boxes.length === 1 && !prevBox && !targetHintNorm) return boxes[0];
 
   const imgArea = Math.max(1, origWidth * origHeight);
   const imgDiag = Math.max(1, Math.hypot(origWidth, origHeight));
 
   if (!prevBox) {
+    if (targetHintNorm) {
+      const tx = Math.max(0, Math.min(1, targetHintNorm.x)) * origWidth;
+      const ty = Math.max(0, Math.min(1, targetHintNorm.y)) * origHeight;
+      let best = boxes[0];
+      let bestScore = -Infinity;
+      for (const box of boxes) {
+        const containsTap = tx >= box.x1 && tx <= box.x2 && ty >= box.y1 && ty <= box.y2;
+        const cx = (box.x1 + box.x2) * 0.5;
+        const cy = (box.y1 + box.y2) * 0.5;
+        const normDist = Math.hypot(cx - tx, cy - ty) / (imgDiag * 0.25);
+        const proximity = Math.exp(-normDist * normDist);
+        const rank = (containsTap ? 1.0 : 0) + proximity * 0.8 + box.score * 0.2;
+        if (rank > bestScore) {
+          bestScore = rank;
+          best = box;
+        }
+      }
+      return best;
+    }
+
     let best = boxes[0];
     let bestScore = -Infinity;
     for (const box of boxes) {

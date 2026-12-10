@@ -274,11 +274,40 @@ select {
   max-height: 62dvh;
 }
 
+.video-viewport {
+  position: relative;
+  width: 100%;
+  max-height: 62dvh;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.video-viewport.tap-selectable {
+  cursor: crosshair;
+}
+
+.video-track-layer {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
 .video-stage video {
   width: 100%;
   max-height: 62dvh;
   display: block;
   object-fit: contain;
+}
+
+.video-track-layer video {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: fill;
 }
 
 .video-stage canvas {
@@ -292,6 +321,41 @@ select {
 .video-stage canvas.interactive {
   pointer-events: auto;
   touch-action: none;
+}
+
+/* 解析前の初期スキーヤーロックオン・ピン */
+.target-reticle {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  transform: translate(-50%, -50%);
+  border: 2px solid #fb7185;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(11, 18, 32, 0.7);
+  pointer-events: none;
+}
+
+.target-reticle::before,
+.target-reticle::after {
+  content: '';
+  position: absolute;
+  background: #fb7185;
+}
+
+.target-reticle::before {
+  left: 50%;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  transform: translateX(-50%);
+}
+
+.target-reticle::after {
+  top: 50%;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  transform: translateY(-50%);
 }
 
 .hud-overlay {

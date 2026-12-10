@@ -10,6 +10,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { AnalysisSettings, AnalyzedRun, FrameMetrics, TurnSegment } from '../types';
 import { drawSkeletonOnCanvas } from '../lib/motionPhoto';
 import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
+import {
+  IDENTITY_VIEWPORT,
+  buildSmoothedTrackingCamera,
+  sampleTrackingViewport,
+} from '../lib/trackingView';
 
 interface AnalyzeTabProps {
   /** 共有中の動画 Blob URL（他タブと共有）。 */
@@ -39,13 +44,18 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const [durationSec, setDurationSec] = useState(0);
+  const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [centerTrack, setCenterTrack] = useState(true);
+  const [trackZoom, setTrackZoom] = useState<1.0 | 1.35>(1.0);
+  const [targetPoint, setTargetPoint] = useState<{ x: number; y: number } | null>(null);
 
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(15);
@@ -57,11 +67,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 動画切り替え時にメタデータ・区間を初期化する
+  // 動画切り替え時にメタデータ・区間・初期ロックオン座標を初期化する
   useEffect(() => {
     setDurationSec(0);
+    setVideoAspect(null);
     setCurrentTimeSec(0);
     setIsPlaying(false);
+    setTargetPoint(null);
     setErrorMsg(null);
   }, [videoUrl]);
 
@@ -72,7 +84,33 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   }, [playbackRate]);
 
-  /** 現在時刻に最も近い解析済みフレームを二分探索的に取得する。 */
+  // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、追尾カメラと骨格を滑らかに更新する
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        setCurrentTimeSec(videoRef.current.currentTime);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlaying]);
+
+  /** 解析結果から生成したスキーヤー中央自動追尾カメラ軌跡。 */
+  const trackingCamera = useMemo(() => {
+    if (!currentRun || currentRun.frames.length === 0) return [];
+    return buildSmoothedTrackingCamera(currentRun.frames, trackZoom);
+  }, [currentRun, trackZoom]);
+
+  /** 現在時刻の追尾ビューポート（追尾 OFF または未解析時は等倍全体）。 */
+  const activeViewport = useMemo(() => {
+    if (!centerTrack || trackingCamera.length === 0) return IDENTITY_VIEWPORT;
+    return sampleTrackingViewport(trackingCamera, currentTimeSec);
+  }, [centerTrack, trackingCamera, currentTimeSec]);
+
+  /** 現在時刻に最も近い解析済みフレームを取得する。 */
   const activeFrame: FrameMetrics | null = useMemo(() => {
     if (!currentRun || currentRun.frames.length === 0) return null;
     let best = currentRun.frames[0];
@@ -87,7 +125,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     return minDiff <= 0.35 ? best : null;
   }, [currentRun, currentTimeSec]);
 
-  // 動画の現在フレームに合わせて骨格オーバーレイを描画する
+  // 動画の現在フレームに合わせて骨格オーバーレイを描画する（ズーム倍率に応じて線幅を補正）
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
     const video = videoRef.current;
@@ -105,18 +143,35 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     ctx.clearRect(0, 0, w, h);
 
     if (showSkeleton && activeFrame?.detected && activeFrame.landmarks) {
-      drawSkeletonOnCanvas(ctx, activeFrame.landmarks, w, h, 0, 0.92);
+      drawSkeletonOnCanvas(ctx, activeFrame.landmarks, w, h, 0, 0.92, 1 / activeViewport.scale);
     }
-  }, [activeFrame, showSkeleton, currentTimeSec]);
+  }, [activeFrame, showSkeleton, currentTimeSec, activeViewport.scale]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
     if (!v || !Number.isFinite(v.duration)) return;
     const dur = Math.round(v.duration * 10) / 10;
     setDurationSec(dur);
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      setVideoAspect({ width: v.videoWidth, height: v.videoHeight });
+    }
     setStartSec(0);
     setEndSec(Math.min(dur, RECOMMENDED_MAX_RANGE_SEC));
     v.playbackRate = playbackRate;
+  };
+
+  /** 等倍表示中の動画タップで、解析対象スキーヤーの初期ロックオン位置を指定する。 */
+  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isAnalyzing) return;
+    // 追尾ズーム表示中は座標誤指定を避けるため等倍表示時のみロックオン変更を受け付ける
+    if (centerTrack && trackingCamera.length > 0) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setTargetPoint({ x, y });
   };
 
   const handleRunAnalysis = async () => {
@@ -132,6 +187,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       sampleFps,
       maxDimension,
       modelVariant,
+      initialTargetPoint: targetPoint,
     };
 
     try {
@@ -143,6 +199,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         controller.signal,
       );
       onRunAnalyzed(run);
+      if (run.summary.detectionRatePct > 0) {
+        setCenterTrack(true);
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         setErrorMsg(
@@ -224,23 +283,71 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         ) : (
           <>
             <div className="video-stage">
-              <video
-                ref={videoRef}
-                src={videoUrl}
-                playsInline
-                muted
-                preload="metadata"
-                onLoadedMetadata={handleLoadedMetadata}
-                onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-              />
-              <canvas ref={overlayCanvasRef} />
-              {activeFrame?.detected && (
+              <div
+                ref={viewportRef}
+                className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
+                style={
+                  videoAspect
+                    ? {
+                        width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
+                        aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
+                      }
+                    : undefined
+                }
+                onClick={handleViewportClick}
+                title={
+                  centerTrack && trackingCamera.length > 0
+                    ? undefined
+                    : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
+                }
+              >
+                <div
+                  className="video-track-layer"
+                  style={
+                    activeViewport.scale > 1.001
+                      ? {
+                          transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
+                        }
+                      : undefined
+                  }
+                >
+                  <video
+                    ref={videoRef}
+                    src={videoUrl}
+                    playsInline
+                    muted
+                    preload="metadata"
+                    onLoadedMetadata={handleLoadedMetadata}
+                    onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                  />
+                  <canvas ref={overlayCanvasRef} />
+                </div>
+
+                {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
+                  <div
+                    className="target-reticle"
+                    style={{
+                      left: `${targetPoint.x * 100}%`,
+                      top: `${targetPoint.y * 100}%`,
+                    }}
+                  />
+                )}
+              </div>
+
+              {(activeFrame?.detected || activeViewport.scale > 1.02) && (
                 <div className="hud-overlay">
-                  <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
-                  <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                  <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
+                  {activeViewport.scale > 1.02 && (
+                    <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
+                  )}
+                  {activeFrame?.detected && (
+                    <>
+                      <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
+                      <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
+                      <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -267,15 +374,56 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   </button>
                 ))}
               </div>
-              <label className="row muted" style={{ cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={showSkeleton}
-                  onChange={(e) => setShowSkeleton(e.target.checked)}
-                />
-                骨格表示
-              </label>
+              <div className="row">
+                {trackingCamera.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-chip ${centerTrack ? 'active' : ''}`}
+                      onClick={() => setCenterTrack((prev) => !prev)}
+                    >
+                      {centerTrack ? '中央追尾 ON' : '全体表示'}
+                    </button>
+                    {centerTrack && (
+                      <button
+                        type="button"
+                        className={`btn btn-chip ${trackZoom > 1.1 ? 'active' : ''}`}
+                        onClick={() => setTrackZoom((z) => (z === 1.0 ? 1.35 : 1.0))}
+                      >
+                        {trackZoom > 1.1 ? '拡大ズーム' : '標準ズーム'}
+                      </button>
+                    )}
+                  </>
+                )}
+                <label className="row muted" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={showSkeleton}
+                    onChange={(e) => setShowSkeleton(e.target.checked)}
+                  />
+                  骨格表示
+                </label>
+              </div>
             </div>
+
+            {!(centerTrack && trackingCamera.length > 0) && (
+              <div className="row-between muted" style={{ marginTop: 6 }}>
+                <span>
+                  {targetPoint
+                    ? `初期ロックオン指定済み (${Math.round(targetPoint.x * 100)}%, ${Math.round(targetPoint.y * 100)}%) — この周辺を中央トリミングして検出します`
+                    : '任意: 動画上のスキーヤーをタップすると初回から周辺を中央トリミングして追尾できます'}
+                </span>
+                {targetPoint && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setTargetPoint(null)}
+                  >
+                    解除
+                  </button>
+                )}
+              </div>
+            )}
 
             {durationSec > 0 && (
               <div style={{ marginTop: 12 }}>

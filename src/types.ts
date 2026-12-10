@@ -5,12 +5,20 @@
  * および各 UI コンポーネント間のデータ契約を一箇所に集約する。
  */
 
-/** MediaPipe Pose の正規化ランドマーク座標（0.0〜1.0）。 */
+/** MediaPipe / RTMPose 互換の正規化ランドマーク座標（0.0〜1.0）。 */
 export interface LandmarkPoint {
   x: number;
   y: number;
   z: number;
   visibility?: number;
+}
+
+/** 元動画に対する正規化バウンディングボックス（0.0〜1.0）。 */
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** ターンの回転方向。画像座標上での内傾方向を基準とする。 */
@@ -47,6 +55,8 @@ export interface FrameMetrics {
   hipCenter: { x: number; y: number } | null;
   /** オーバーレイ描画用の全33関節座標（未検出時は null）。 */
   landmarks: LandmarkPoint[] | null;
+  /** 検出された主スキーヤーの正規化バウンディングボックス（自動追尾ズーム用、旧データ互換のため任意）。 */
+  bbox?: NormalizedBox | null;
 }
 
 /** 自動検出された1ターン分の区間と集計値。 */
@@ -129,6 +139,8 @@ export interface AnalysisSettings {
   maxDimension: number;
   /** 使用する 2段階骨格推定モデルの精度バリアント（lite: DEIMv2-Atto / full: DEIMv2-Pico）。 */
   modelVariant: 'lite' | 'full';
+  /** 解析開始前にユーザーが動画上でタップ指定したスキーヤー初期位置（0〜1 正規化座標、任意）。 */
+  initialTargetPoint?: { x: number; y: number } | null;
 }
 
 /** 1ラン分の完全な解析結果（メモリ・IndexedDB 保存兼用）。 */

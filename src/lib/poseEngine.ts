@@ -26,13 +26,16 @@ import {
 import {
   RTMPOSE_INPUT_HEIGHT,
   RTMPOSE_INPUT_WIDTH,
+  computeInitialTapRoi,
   computeRtmposeCropSpec,
+  computeTrackingRoi,
   mapCocoWholeBody133ToLandmarks33,
-  parseDeimv2BodyBoxes,
+  parseDeimv2BodyBoxesInRoi,
   rgbaToDeimv2BgrTensor,
   rgbaToRtmposeRgbTensor,
   selectTargetSkierBox,
   type DetectedBox,
+  type PixelRect,
 } from './topDownPose';
 
 /** ONNX Runtime Web の WASM/JSEP ランタイム配信元（package.json の onnxruntime-web バージョンと一致させる）。 */
@@ -198,20 +201,84 @@ async function getTopDownRuntime(
 }
 
 /**
- * 1フレームの描画ソースに対して DEIMv2 人物検出 → ネイティブ解像度クロップ → RTMPose 骨格推定を実行する。
+ * 指定 ROI（または全画面）を `detCanvas` に描画して DEIMv2-Wholebody34 で人物枠を検出する。
  *
- * 呼び出し側で再利用キャンバスと入力バッファを渡せるようにし、連続フレーム処理のメモリ割り当てを抑える。
+ * ROI 切り出し領域の縦横比を維持したまま `detCanvas` に収めることで、
+ * 人物が極端に歪んで検出精度が落ちるのを防ぐ。
+ */
+async function runDeimv2OnRegion(params: {
+  detector: ort.InferenceSession;
+  source: HTMLVideoElement | HTMLCanvasElement;
+  roi: PixelRect;
+  maxDetSide: number;
+  detCanvas: HTMLCanvasElement;
+  detCtx: CanvasRenderingContext2D;
+  detBuffer?: Float32Array;
+}): Promise<{ bodies: DetectedBox[]; detBuffer: Float32Array }> {
+  const { detector, source, roi, maxDetSide, detCanvas, detCtx } = params;
+  const scale = Math.min(1, maxDetSide / Math.max(roi.width, roi.height));
+  const targetW = Math.max(64, Math.round(roi.width * scale));
+  const targetH = Math.max(64, Math.round(roi.height * scale));
+
+  if (detCanvas.width !== targetW || detCanvas.height !== targetH) {
+    detCanvas.width = targetW;
+    detCanvas.height = targetH;
+  }
+
+  detCtx.drawImage(
+    source,
+    roi.x,
+    roi.y,
+    roi.width,
+    roi.height,
+    0,
+    0,
+    targetW,
+    targetH,
+  );
+  const detImageData = detCtx.getImageData(0, 0, targetW, targetH);
+  const detBuffer = rgbaToDeimv2BgrTensor(detImageData.data, targetW, targetH, params.detBuffer);
+
+  const detInputName = detector.inputNames[0] ?? 'input_bgr';
+  const detOutputName = detector.outputNames[0] ?? 'label_xyxy_score';
+  const detTensor = new ort.Tensor('float32', detBuffer, [1, 3, targetH, targetW]);
+
+  try {
+    const detResults = await detector.run({ [detInputName]: detTensor });
+    const outTensor = detResults[detOutputName];
+    try {
+      const outData = outTensor.data as Float32Array;
+      const numQueries = Number(outTensor.dims[1] ?? Math.floor(outData.length / 6));
+      const bodies = parseDeimv2BodyBoxesInRoi(outData, numQueries, roi, 0.3);
+      return { bodies, detBuffer };
+    } finally {
+      outTensor.dispose();
+    }
+  } finally {
+    detTensor.dispose();
+  }
+}
+
+/**
+ * 1フレームの描画ソースに対して追尾 ROI DEIMv2 人物検出 → ネイティブ解像度クロップ → RTMPose 骨格推定を実行する。
+ *
+ * 1. 前フレーム枠（または初期タップ位置）がある場合は、その周辺を元解像度から中央トリミングした ROI で
+ *    DEIMv2 を実行する（遠景スキーヤーを拡大して検出精度を上げる）。
+ * 2. ROI 内で見つからなかった場合は、同フレーム内で自動的に全画面検出へフォールバックする。
+ * 3. 見つかった枠を元動画ネイティブ解像度から 192×256 へクロップして RTMPose を実行する。
  */
 async function inferTopDownSingleFrame(params: {
   runtime: TopDownRuntime;
   source: HTMLVideoElement | HTMLCanvasElement;
   origWidth: number;
   origHeight: number;
+  maxDetSide: number;
   detCanvas: HTMLCanvasElement;
   detCtx: CanvasRenderingContext2D;
   cropCtx: CanvasRenderingContext2D;
   prevBox: DetectedBox | null;
   missedCount: number;
+  targetHintNorm?: { x: number; y: number } | null;
   detBuffer?: Float32Array;
   poseBuffer?: Float32Array;
 }): Promise<{
@@ -226,41 +293,64 @@ async function inferTopDownSingleFrame(params: {
     source,
     origWidth,
     origHeight,
+    maxDetSide,
     detCanvas,
     detCtx,
     cropCtx,
     prevBox,
     missedCount,
+    targetHintNorm,
   } = params;
 
-  // 1. 第1段: 縮小キャンバスへ描画して DEIMv2-Wholebody34 でスキーヤーの全身枠を検出する
-  detCtx.drawImage(source, 0, 0, detCanvas.width, detCanvas.height);
-  const detImageData = detCtx.getImageData(0, 0, detCanvas.width, detCanvas.height);
-  const detBuffer = rgbaToDeimv2BgrTensor(
-    detImageData.data,
-    detCanvas.width,
-    detCanvas.height,
-    params.detBuffer,
-  );
+  const fullRoi: PixelRect = { x: 0, y: 0, width: origWidth, height: origHeight };
+  const focusedRoi = prevBox
+    ? computeTrackingRoi(prevBox, origWidth, origHeight)
+    : targetHintNorm
+      ? computeInitialTapRoi(targetHintNorm, origWidth, origHeight)
+      : null;
 
-  const detInputName = runtime.detector.inputNames[0] ?? 'input_bgr';
-  const detOutputName = runtime.detector.outputNames[0] ?? 'label_xyxy_score';
-  const detTensor = new ort.Tensor('float32', detBuffer, [1, 3, detCanvas.height, detCanvas.width]);
-
+  // 1. 第1段: 追尾 ROI（ある場合）で DEIMv2 を実行し、ロスト時は全画面探索へフォールバックする
+  let detBuffer = params.detBuffer;
   let targetBox: DetectedBox | null = null;
-  try {
-    const detResults = await runtime.detector.run({ [detInputName]: detTensor });
-    const outTensor = detResults[detOutputName];
-    try {
-      const outData = outTensor.data as Float32Array;
-      const numQueries = Number(outTensor.dims[1] ?? Math.floor(outData.length / 6));
-      const bodies = parseDeimv2BodyBoxes(outData, numQueries, origWidth, origHeight, 0.3);
-      targetBox = selectTargetSkierBox(bodies, prevBox, origWidth, origHeight);
-    } finally {
-      outTensor.dispose();
-    }
-  } finally {
-    detTensor.dispose();
+
+  if (focusedRoi) {
+    const roiRun = await runDeimv2OnRegion({
+      detector: runtime.detector,
+      source,
+      roi: focusedRoi,
+      maxDetSide,
+      detCanvas,
+      detCtx,
+      detBuffer,
+    });
+    detBuffer = roiRun.detBuffer;
+    targetBox = selectTargetSkierBox(
+      roiRun.bodies,
+      prevBox,
+      origWidth,
+      origHeight,
+      prevBox ? null : targetHintNorm,
+    );
+  }
+
+  if (!targetBox) {
+    const fullRun = await runDeimv2OnRegion({
+      detector: runtime.detector,
+      source,
+      roi: fullRoi,
+      maxDetSide,
+      detCanvas,
+      detCtx,
+      detBuffer,
+    });
+    detBuffer = fullRun.detBuffer;
+    targetBox = selectTargetSkierBox(
+      fullRun.bodies,
+      prevBox,
+      origWidth,
+      origHeight,
+      prevBox ? null : targetHintNorm,
+    );
   }
 
   // 一時的な雪煙などで検出が途切れた直後は、直前枠を最大 MAX_MISSED_DETECTION_HOLD フレーム維持する
@@ -276,7 +366,7 @@ async function inferTopDownSingleFrame(params: {
       landmarks: null,
       activeBox: null,
       detectedThisFrame: false,
-      detBuffer,
+      detBuffer: detBuffer ?? new Float32Array(0),
       poseBuffer,
     };
   }
@@ -352,7 +442,7 @@ async function inferTopDownSingleFrame(params: {
     landmarks,
     activeBox,
     detectedThisFrame,
-    detBuffer,
+    detBuffer: detBuffer ?? new Float32Array(0),
     poseBuffer,
   };
 }
@@ -395,6 +485,7 @@ export async function detectSkierPoseOnCanvas(
       source,
       origWidth,
       origHeight,
+      maxDetSide: detCap,
       detCanvas,
       detCtx,
       cropCtx,
@@ -410,6 +501,7 @@ export async function detectSkierPoseOnCanvas(
         source,
         origWidth,
         origHeight,
+        maxDetSide: detCap,
         detCanvas,
         detCtx,
         cropCtx,
@@ -614,11 +706,13 @@ export async function analyzeVideoRange(
         source: video,
         origWidth,
         origHeight,
+        maxDetSide: detCap,
         detCanvas,
         detCtx,
         cropCtx,
         prevBox,
         missedCount,
+        targetHintNorm: settings.initialTargetPoint,
         detBuffer,
         poseBuffer,
       });
@@ -631,11 +725,13 @@ export async function analyzeVideoRange(
           source: video,
           origWidth,
           origHeight,
+          maxDetSide: detCap,
           detCanvas,
           detCtx,
           cropCtx,
           prevBox,
           missedCount,
+          targetHintNorm: settings.initialTargetPoint,
           detBuffer,
           poseBuffer,
         });
@@ -658,10 +754,20 @@ export async function analyzeVideoRange(
     }
 
     if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
-      thumbnailDataUrl = createThumbnailDataUrl(detCanvas, 320);
+      thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
     }
 
-    frames.push(computeFrameMetrics(stepOut.landmarks, t));
+    const frameMetric = computeFrameMetrics(stepOut.landmarks, t);
+    if (stepOut.activeBox) {
+      frameMetric.bbox = {
+        x: Math.round((stepOut.activeBox.x1 / origWidth) * 10000) / 10000,
+        y: Math.round((stepOut.activeBox.y1 / origHeight) * 10000) / 10000,
+        width: Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / origWidth) * 10000) / 10000,
+        height:
+          Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / origHeight) * 10000) / 10000,
+      };
+    }
+    frames.push(frameMetric);
 
     const pct = 10 + Math.round(((i + 1) / timestamps.length) * 85);
     const epTag = runtime.provider === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -703,15 +809,20 @@ export async function analyzeVideoRange(
   };
 }
 
-/** サムネイル保存用に軽量な JPEG Data URL を作成する。 */
-function createThumbnailDataUrl(sourceCanvas: HTMLCanvasElement, maxWidth: number): string {
-  const ratio = Math.min(1, maxWidth / sourceCanvas.width);
+/** サムネイル保存用に動画全体から軽量な JPEG Data URL を作成する。 */
+function createThumbnailDataUrl(
+  source: HTMLVideoElement | HTMLCanvasElement,
+  sourceWidth: number,
+  sourceHeight: number,
+  maxWidth: number,
+): string {
+  const ratio = Math.min(1, maxWidth / Math.max(1, sourceWidth));
   const thumbCanvas = document.createElement('canvas');
-  thumbCanvas.width = Math.max(1, Math.round(sourceCanvas.width * ratio));
-  thumbCanvas.height = Math.max(1, Math.round(sourceCanvas.height * ratio));
+  thumbCanvas.width = Math.max(1, Math.round(sourceWidth * ratio));
+  thumbCanvas.height = Math.max(1, Math.round(sourceHeight * ratio));
   const tctx = thumbCanvas.getContext('2d');
   if (!tctx) return '';
-  tctx.drawImage(sourceCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+  tctx.drawImage(source, 0, 0, thumbCanvas.width, thumbCanvas.height);
   return thumbCanvas.toDataURL('image/jpeg', 0.72);
 }
 
