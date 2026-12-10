@@ -10,6 +10,10 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: {
+    // onnxruntime-web の動的 WASM/JSEP ローダーが事前バンドルで壊れないよう除外する
+    exclude: ['onnxruntime-web'],
+  },
   server: {
     host: true,
     port: 5173,

@@ -1,0 +1,405 @@
+/**
+ * DEIMv2-Wholebody34 + RTMPose-WholeBody の 2段階（Top-Down）骨格推定向け純粋計算モジュール。
+ *
+ * ブラウザ DOM や ONNX Runtime に依存しない前処理・後処理・トラッキング・座標変換を集約し、
+ * Vitest で決定的に単体テストできるようにしている。
+ *
+ * パイプライン仕様（PINTO_model_zoo 由来）:
+ *   1. 検出（472_DEIMv2-Wholebody34）:
+ *      - 入力: `input_bgr` float32[1, 3, H, W]（BGR 0〜255、モデル内でリサイズ＆正規化を実施）
+ *      - 出力: `label_xyxy_score` float32[1, 340, 6] = [classId, x1, y1, x2, y2, score]
+ *        座標は 0〜1 正規化。classId=0 が全身 `body`。
+ *   2. 骨格推定（393_RTMPose_WholeBody / PINTO_special `with_post`）:
+ *      - 入力:
+ *          `input`: float32[1, 3, 256, 192]（RGB、ImageNet mean/std 正規化）
+ *          `bboxes_width_height`: int64[1, 2] = [bboxW, bboxH]（整数ピクセル）
+ *      - モデル内部後処理（make_get_simcc_maximum.py）が bbox を 1.25 倍＋アスペクト 3:4 補正した
+ *        座標系から bbox 左上原点基準のピクセル座標へ逆写像する。
+ *      - 出力: `keypoints_xy_score` float32[1, 133, 3] = [xRelToBox, yRelToBox, score]
+ */
+
+import type { LandmarkPoint } from '../types';
+
+/** RTMPose 入力の幅（ピクセル）。 */
+export const RTMPOSE_INPUT_WIDTH = 192;
+
+/** RTMPose 入力の高さ（ピクセル）。 */
+export const RTMPOSE_INPUT_HEIGHT = 256;
+
+/** RTMPose 内部後処理と一致させるためのバウンディングボックス拡大率。 */
+const RTMPOSE_BBOX_SCALE_FACTOR = 1.25;
+
+/** RTMPose 入力のアスペクト比（幅 / 高さ = 192 / 256 = 0.75）。 */
+const RTMPOSE_ASPECT_RATIO = RTMPOSE_INPUT_WIDTH / RTMPOSE_INPUT_HEIGHT;
+
+/** ImageNet RGB 正規化の平均値（0〜255 スケール）。 */
+const IMAGENET_RGB_MEAN = [123.675, 116.28, 103.53] as const;
+
+/** ImageNet RGB 正規化の標準偏差（0〜255 スケール）。 */
+const IMAGENET_RGB_STD = [58.395, 57.12, 57.375] as const;
+
+/** DEIMv2-Wholebody34 における全身 `body` クラスの ID。 */
+export const DEIMV2_BODY_CLASS_ID = 0;
+
+/** 人物検出結果（元動画のピクセル座標系）。 */
+export interface DetectedBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  score: number;
+}
+
+/** Canvas 切り出し用の矩形領域。 */
+export interface PixelRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * RTMPose 推論に必要なクロップ情報と座標逆写像パラメータ。
+ *
+ * `srcRect` を元動画/Canvas から切り出し、`192×256` 作業用 Canvas の `dstRect` へ描画することで、
+ * 画面端にはみ出す場合でもブラウザ間の `drawImage` 挙動差を避けて正確な 0 パディングを実現する。
+ */
+export interface RtmposeCropSpec {
+  /** モデルへ渡す整数幅 `bboxes_width_height[0]`。 */
+  bboxWidthInt: number;
+  /** モデルへ渡す整数高さ `bboxes_width_height[1]`。 */
+  bboxHeightInt: number;
+  /** 出力座標に加算する元画像上の左上 X（ピクセル）。 */
+  boxOriginX: number;
+  /** 出力座標に加算する元画像上の左上 Y（ピクセル）。 */
+  boxOriginY: number;
+  /** 1.25 倍＋アスペクト補正後の仮想クロップ左上 X（元画像外になり得る）。 */
+  cropX1: number;
+  /** 1.25 倍＋アスペクト補正後の仮想クロップ左上 Y（元画像外になり得る）。 */
+  cropY1: number;
+  /** 1.25 倍＋アスペクト補正後のクロップ幅（ピクセル）。 */
+  scaleW: number;
+  /** 1.25 倍＋アスペクト補正後のクロップ高さ（ピクセル）。 */
+  scaleH: number;
+  /** 元画像内にクリップした転送元矩形（画面外のみなら width/height が 0）。 */
+  srcRect: PixelRect;
+  /** `192×256` キャンバス上の転送先矩形。 */
+  dstRect: PixelRect;
+}
+
+/**
+ * COCO-WholeBody（133点）のインデックスから、アプリ標準の 33点（MediaPipe 互換配置）への対応表。
+ *
+ * 既存の指標計算・骨格描画・IndexedDB 保存形式との互換性を保ちつつ、
+ * 足先（つま先・かかと）まで含めてマッピングする。
+ */
+const COCO_WHOLEBODY_TO_MP33: ReadonlyArray<readonly [number, number]> = [
+  [0, 0], // nose
+  [1, 2], // left_eye
+  [2, 5], // right_eye
+  [3, 7], // left_ear
+  [4, 8], // right_ear
+  [5, 11], // left_shoulder
+  [6, 12], // right_shoulder
+  [7, 13], // left_elbow
+  [8, 14], // right_elbow
+  [9, 15], // left_wrist
+  [10, 16], // right_wrist
+  [11, 23], // left_hip
+  [12, 24], // right_hip
+  [13, 25], // left_knee
+  [14, 26], // right_knee
+  [15, 27], // left_ankle
+  [16, 28], // right_ankle
+  [19, 29], // left_heel
+  [22, 30], // right_heel
+  [17, 31], // left_big_toe -> left_foot_index
+  [20, 32], // right_big_toe -> right_foot_index
+];
+
+/**
+ * DEIMv2-Wholebody34 の出力配列から全身（classId=0）バウンディングボックスを抽出する。
+ *
+ * @param outputData `label_xyxy_score` のフラット配列（長さ `numQueries * 6`）
+ * @param numQueries クエリ数（Atto/Pico は 340）
+ * @param origWidth 元動画の幅（px）
+ * @param origHeight 元動画の高さ（px）
+ * @param scoreThreshold 採用する最低信頼度（雪煙や遠景での取りこぼしを抑えるため既定 0.30）
+ */
+export function parseDeimv2BodyBoxes(
+  outputData: ArrayLike<number>,
+  numQueries: number,
+  origWidth: number,
+  origHeight: number,
+  scoreThreshold = 0.3,
+): DetectedBox[] {
+  const boxes: DetectedBox[] = [];
+  const limit = Math.min(numQueries, Math.floor(outputData.length / 6));
+
+  for (let i = 0; i < limit; i += 1) {
+    const base = i * 6;
+    const classId = Math.round(outputData[base]);
+    const score = outputData[base + 5];
+    if (classId !== DEIMV2_BODY_CLASS_ID || score < scoreThreshold) {
+      continue;
+    }
+
+    const x1 = Math.max(0, Math.min(1, outputData[base + 1])) * origWidth;
+    const y1 = Math.max(0, Math.min(1, outputData[base + 2])) * origHeight;
+    const x2 = Math.max(0, Math.min(1, outputData[base + 3])) * origWidth;
+    const y2 = Math.max(0, Math.min(1, outputData[base + 4])) * origHeight;
+
+    // 4px 未満の極小・潰れたノイズ枠を除外する
+    if (x2 - x1 < 4 || y2 - y1 < 4) {
+      continue;
+    }
+
+    boxes.push({ x1, y1, x2, y2, score });
+  }
+
+  return boxes;
+}
+
+/** 2つのバウンディングボックスの IoU（0〜1）を計算する。 */
+export function computeBoxIoU(a: DetectedBox, b: DetectedBox): number {
+  const ix1 = Math.max(a.x1, b.x1);
+  const iy1 = Math.max(a.y1, b.y1);
+  const ix2 = Math.min(a.x2, b.x2);
+  const iy2 = Math.min(a.y2, b.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+
+  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+  const union = areaA + areaB - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * 複数人写っているゲレンデ映像から、解析対象の主スキーヤー枠を1つ選択する。
+ *
+ * - 初回フレーム（`prevBox === null`）: 画面中央付近かつ一定面積を持つ高信頼人物を優先する。
+ * - 追跡中フレーム: 前フレーム枠との IoU・中心距離・サイズ連続性を重視し、
+ *   背景の他スキーヤーやリフト支柱への誤乗り換えを防ぐ。
+ */
+export function selectTargetSkierBox(
+  boxes: DetectedBox[],
+  prevBox: DetectedBox | null,
+  origWidth: number,
+  origHeight: number,
+): DetectedBox | null {
+  if (boxes.length === 0) return null;
+  if (boxes.length === 1 && !prevBox) return boxes[0];
+
+  const imgArea = Math.max(1, origWidth * origHeight);
+  const imgDiag = Math.max(1, Math.hypot(origWidth, origHeight));
+
+  if (!prevBox) {
+    let best = boxes[0];
+    let bestScore = -Infinity;
+    for (const box of boxes) {
+      const cx = (box.x1 + box.x2) * 0.5;
+      const cy = (box.y1 + box.y2) * 0.5;
+      const distFromCenter = Math.hypot(cx - origWidth * 0.5, cy - origHeight * 0.5) / imgDiag;
+      const centerWeight = 0.65 + 0.35 * Math.max(0, 1 - distFromCenter * 1.5);
+      const areaRatio = Math.max(1e-5, ((box.x2 - box.x1) * (box.y2 - box.y1)) / imgArea);
+      const rank = box.score * centerWeight * Math.pow(areaRatio, 0.25);
+      if (rank > bestScore) {
+        bestScore = rank;
+        best = box;
+      }
+    }
+    return best;
+  }
+
+  const prevCx = (prevBox.x1 + prevBox.x2) * 0.5;
+  const prevCy = (prevBox.y1 + prevBox.y2) * 0.5;
+  const prevDiag = Math.max(16, Math.hypot(prevBox.x2 - prevBox.x1, prevBox.y2 - prevBox.y1));
+  const prevArea = Math.max(1, (prevBox.x2 - prevBox.x1) * (prevBox.y2 - prevBox.y1));
+
+  let best: DetectedBox | null = null;
+  let bestScore = -Infinity;
+
+  for (const box of boxes) {
+    const iou = computeBoxIoU(box, prevBox);
+    const cx = (box.x1 + box.x2) * 0.5;
+    const cy = (box.y1 + box.y2) * 0.5;
+    // 人物サイズ基準と画面サイズ基準の大きい方で正規化し、遠景でも高速滑走に対応できるようにする
+    const normDist = Math.hypot(cx - prevCx, cy - prevCy) / Math.max(prevDiag * 1.8, imgDiag * 0.22);
+    const proximity = Math.exp(-normDist * normDist);
+
+    const area = Math.max(1, (box.x2 - box.x1) * (box.y2 - box.y1));
+    const sizeRatio = Math.min(area / prevArea, prevArea / area);
+
+    const rank = iou * 0.5 + proximity * 0.3 + sizeRatio * 0.1 + box.score * 0.1;
+    if (rank > bestScore) {
+      bestScore = rank;
+      best = box;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * 検出された人物枠から、RTMPose `with_post` モデルの内部逆写像と完全一致するクロップ仕様を計算する。
+ *
+ * `make_get_simcc_maximum.py` では整数 `bboxes_width_height` から `scale = wh * 1.25` と
+ * アスペクト 0.75 補正を算出するため、ここでも同じ丸め値を使って座標ズレをゼロにする。
+ */
+export function computeRtmposeCropSpec(
+  box: DetectedBox,
+  origWidth: number,
+  origHeight: number,
+): RtmposeCropSpec {
+  const bboxWidthInt = Math.max(2, Math.round(box.x2 - box.x1));
+  const bboxHeightInt = Math.max(2, Math.round(box.y2 - box.y1));
+
+  const rawW = bboxWidthInt * RTMPOSE_BBOX_SCALE_FACTOR;
+  const rawH = bboxHeightInt * RTMPOSE_BBOX_SCALE_FACTOR;
+  const scaleW = Math.max(rawH * RTMPOSE_ASPECT_RATIO, rawW);
+  const scaleH = Math.max(rawW / RTMPOSE_ASPECT_RATIO, rawH);
+
+  // モデル内部の `center = bboxes_width_height / 2` と整合するよう、`box.x1 + bboxWidthInt / 2` を中心に取る
+  const centerX = box.x1 + bboxWidthInt * 0.5;
+  const centerY = box.y1 + bboxHeightInt * 0.5;
+  const cropX1 = centerX - scaleW * 0.5;
+  const cropY1 = centerY - scaleH * 0.5;
+  const cropX2 = cropX1 + scaleW;
+  const cropY2 = cropY1 + scaleH;
+
+  // 元画像との交差領域だけを転送する（画面外は 0 パディングのまま残す）
+  const sx1 = Math.max(0, Math.min(origWidth, cropX1));
+  const sy1 = Math.max(0, Math.min(origHeight, cropY1));
+  const sx2 = Math.max(0, Math.min(origWidth, cropX2));
+  const sy2 = Math.max(0, Math.min(origHeight, cropY2));
+  const sw = Math.max(0, sx2 - sx1);
+  const sh = Math.max(0, sy2 - sy1);
+
+  const dx = ((sx1 - cropX1) / scaleW) * RTMPOSE_INPUT_WIDTH;
+  const dy = ((sy1 - cropY1) / scaleH) * RTMPOSE_INPUT_HEIGHT;
+  const dw = (sw / scaleW) * RTMPOSE_INPUT_WIDTH;
+  const dh = (sh / scaleH) * RTMPOSE_INPUT_HEIGHT;
+
+  return {
+    bboxWidthInt,
+    bboxHeightInt,
+    boxOriginX: box.x1,
+    boxOriginY: box.y1,
+    cropX1,
+    cropY1,
+    scaleW,
+    scaleH,
+    srcRect: { x: sx1, y: sy1, width: sw, height: sh },
+    dstRect: { x: dx, y: dy, width: dw, height: dh },
+  };
+}
+
+/**
+ * Canvas の RGBA ピクセル配列を DEIMv2 入力用の NCHW BGR Float32 配列（0〜255）へ変換する。
+ *
+ * 呼び出し側で再利用バッファ `outBuffer` を渡すとフレームごとの GC 負荷を抑えられる。
+ */
+export function rgbaToDeimv2BgrTensor(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  const target =
+    outBuffer && outBuffer.length === pixelCount * 3
+      ? outBuffer
+      : new Float32Array(pixelCount * 3);
+
+  const planeG = pixelCount;
+  const planeR = pixelCount * 2;
+  for (let i = 0; i < pixelCount; i += 1) {
+    const rgbaIdx = i * 4;
+    // OpenCV 由来の input_bgr 契約に合わせ B, G, R の順で格納する
+    target[i] = rgba[rgbaIdx + 2];
+    target[planeG + i] = rgba[rgbaIdx + 1];
+    target[planeR + i] = rgba[rgbaIdx];
+  }
+  return target;
+}
+
+/**
+ * 192×256 クロップ画像の RGBA 配列を RTMPose 入力用の NCHW RGB 正規化 Float32 配列へ変換する。
+ *
+ * MMPose の学習設定（ImageNet RGB 平均・標準偏差）に従いチャネルごとに正規化する。
+ */
+export function rgbaToRtmposeRgbTensor(
+  rgba: Uint8ClampedArray,
+  width = RTMPOSE_INPUT_WIDTH,
+  height = RTMPOSE_INPUT_HEIGHT,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  const target =
+    outBuffer && outBuffer.length === pixelCount * 3
+      ? outBuffer
+      : new Float32Array(pixelCount * 3);
+
+  const [meanR, meanG, meanB] = IMAGENET_RGB_MEAN;
+  const [stdR, stdG, stdB] = IMAGENET_RGB_STD;
+  const planeG = pixelCount;
+  const planeB = pixelCount * 2;
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const rgbaIdx = i * 4;
+    target[i] = (rgba[rgbaIdx] - meanR) / stdR;
+    target[planeG + i] = (rgba[rgbaIdx + 1] - meanG) / stdG;
+    target[planeB + i] = (rgba[rgbaIdx + 2] - meanB) / stdB;
+  }
+  return target;
+}
+
+/**
+ * RTMPose WholeBody（133点）の出力を元動画基準の正規化 33点ランドマーク配列へ変換する。
+ *
+ * @param keypointsData `keypoints_xy_score` のフラット配列（長さ 133 * 3）
+ * @param boxOriginX 人物枠の元画像左上 X（px）
+ * @param boxOriginY 人物枠の元画像左上 Y（px）
+ * @param origWidth 元動画の幅（px）
+ * @param origHeight 元動画の高さ（px）
+ */
+export function mapCocoWholeBody133ToLandmarks33(
+  keypointsData: ArrayLike<number>,
+  boxOriginX: number,
+  boxOriginY: number,
+  origWidth: number,
+  origHeight: number,
+): LandmarkPoint[] {
+  const safeW = Math.max(1, origWidth);
+  const safeH = Math.max(1, origHeight);
+
+  const landmarks: LandmarkPoint[] = Array.from({ length: 33 }, () => ({
+    x: 0,
+    y: 0,
+    z: 0,
+    visibility: 0,
+  }));
+
+  for (const [cocoIdx, mpIdx] of COCO_WHOLEBODY_TO_MP33) {
+    const base = cocoIdx * 3;
+    if (base + 2 >= keypointsData.length) continue;
+
+    const absX = boxOriginX + keypointsData[base];
+    const absY = boxOriginY + keypointsData[base + 1];
+    const rawScore = keypointsData[base + 2];
+
+    // SimCC のピーク値は 1.0 をわずかに超える場合があるため [0, 1] に丸める
+    const visibility = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0;
+    landmarks[mpIdx] = {
+      x: absX / safeW,
+      y: absY / safeH,
+      z: 0,
+      visibility,
+    };
+  }
+
+  return landmarks;
+}

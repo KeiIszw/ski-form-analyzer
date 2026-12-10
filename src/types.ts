@@ -127,7 +127,7 @@ export interface AnalysisSettings {
   sampleFps: number;
   /** 解析時の長辺最大ピクセル数。 */
   maxDimension: number;
-  /** 使用する MediaPipe Pose モデル精度。 */
+  /** 使用する 2段階骨格推定モデルの精度バリアント（lite: DEIMv2-Atto / full: DEIMv2-Pico）。 */
   modelVariant: 'lite' | 'full';
 }
 

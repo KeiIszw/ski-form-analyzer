@@ -11,13 +11,14 @@
  */
 
 import type { LandmarkPoint, MotionPhotoOptions } from '../types';
-import { getPoseLandmarker, seekVideoTo } from './poseEngine';
+import { detectSkierPoseOnCanvas, getPoseLandmarker, seekVideoTo } from './poseEngine';
 import { POSE_INDEX } from './skiMetrics';
+import type { DetectedBox } from './topDownPose';
 
 /** Motion Photo の最大長辺ピクセル数（スマホの Canvas メモリ上限を考慮）。 */
 const MOTION_PHOTO_MAX_DIM = 1280;
 
-/** 骨格オーバーレイ描画で結ぶ関節ペア。 */
+/** 骨格オーバーレイ描画で結ぶ関節ペア（体幹・四肢に加えて RTMPose WholeBody の足先も含む）。 */
 export const SKELETON_EDGES: ReadonlyArray<readonly [number, number]> = [
   [11, 12],
   [11, 13],
@@ -31,6 +32,12 @@ export const SKELETON_EDGES: ReadonlyArray<readonly [number, number]> = [
   [25, 27],
   [24, 26],
   [26, 28],
+  [27, 29],
+  [27, 31],
+  [29, 31],
+  [28, 30],
+  [28, 32],
+  [30, 32],
 ];
 
 /** Motion Photo 生成結果。 */
@@ -109,6 +116,7 @@ export async function generateMotionPhoto(
 
   const hipTrail: Array<{ x: number; y: number }> = [];
   const skeletonSnapshots: Array<{ landmarks: LandmarkPoint[]; offsetX: number }> = [];
+  let prevBox: DetectedBox | null = null;
 
   for (let i = 0; i < timestamps.length; i += 1) {
     const t = timestamps[i];
@@ -125,9 +133,16 @@ export async function generateMotionPhoto(
       }
     }
 
+    // 骨格座標は高精度な DEIMv2 + RTMPose で推定し、切り抜きマスクのみ MediaPipe を補助利用する
+    const topDown = await detectSkierPoseOnCanvas(frameCanvas, 'full', prevBox);
+    if (topDown.box) {
+      prevBox = topDown.box;
+    }
+
     const result = landmarker.detect(frameCanvas);
     const landmarks: LandmarkPoint[] | null =
-      result.landmarks && result.landmarks.length > 0 ? result.landmarks[0] : null;
+      topDown.landmarks ??
+      (result.landmarks && result.landmarks.length > 0 ? result.landmarks[0] : null);
     const mask =
       result.segmentationMasks && result.segmentationMasks.length > 0
         ? result.segmentationMasks[0]

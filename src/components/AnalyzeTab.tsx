@@ -51,7 +51,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [endSec, setEndSec] = useState(15);
   const [sampleFps, setSampleFps] = useState(12);
   const [maxDimension, setMaxDimension] = useState(640);
-  const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('lite');
+  const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('full');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
@@ -364,8 +364,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     onChange={(e) => setModelVariant(e.target.value as 'lite' | 'full')}
                     aria-label="AIモデル精度"
                   >
-                    <option value="lite">Pose Lite（軽量）</option>
-                    <option value="full">Pose Full（高精度）</option>
+                    <option value="full">DEIMv2-Pico + RTMPose-M（高精度・推奨）</option>
+                    <option value="lite">DEIMv2-Atto + RTMPose-M（軽量検出）</option>
                   </select>
                 </div>
 
