@@ -871,9 +871,10 @@ export async function analyzeVideoRange(
   });
 
   // 既存 <video> が同一 URL であればデコード完了を待って再利用し、多重デコーダ生成を避ける
+  const existingSrc = existingVideo?.getAttribute('src') ?? '';
   const existingMatchesUrl = Boolean(
     existingVideo &&
-      (existingVideo.currentSrc === videoUrl || existingVideo.getAttribute('src') === videoUrl),
+      (existingVideo.currentSrc.startsWith(videoUrl) || existingSrc.startsWith(videoUrl)),
   );
   const canReuseExisting =
     existingMatchesUrl && existingVideo ? await waitVideoReady(existingVideo, 6000, signal) : false;

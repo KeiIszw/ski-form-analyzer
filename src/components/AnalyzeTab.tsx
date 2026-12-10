@@ -271,19 +271,37 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   /**
    * 映像フレーム・追尾クロップ・骨格・3点角度ハイライトを単一の表示 Canvas へ一括合成描画する。
    *
-   * `<video>` と別レイヤーの CSS `transform`・骨格 Canvas を組み合わせると、
-   * GPU 動画デコーダと DOM コンポジタの更新が 1 VSync ズレて再生中・コマ送り時に一瞬ブレる。
-   * 1枚の Canvas へ同一フレーム内で原子的に描画することで、映像・ズーム・骨格のブレを原理的にゼロ化する。
+   * 未解析時（追尾・骨格・ハイライトがいずれも不要な状態）は表示 Canvas を透明にクリアして
+   * 背面のネイティブ `<video>`（opacity: 1）をそのまま見せることで、
+   * iOS Safari でも動画読み込み直後の黒画面やトリミング時のシーク未追従を防ぐ。
    */
   const renderOverlayAtTime = (mediaTimeSec: number) => {
     const video = videoRef.current;
     const canvas = displayCanvasRef.current;
-    if (!canvas || !video || video.readyState < 2 || video.videoWidth === 0) return;
+    if (!canvas || !video) return;
 
     const state = syncRenderStateRef.current;
     if (state.busy) return;
 
     lastMediaTimeRef.current = mediaTimeSec;
+
+    const needsComposite =
+      state.frames.length > 0 &&
+      ((state.centerTrack && state.trackingCamera.length > 0) ||
+        state.showSkeleton ||
+        state.highlightedMetric !== null);
+
+    if (!needsComposite) {
+      // 未解析時・等倍素通し時は Canvas を透明にしてネイティブ <video> を直接表示する
+      const ctx = canvas.getContext('2d');
+      if (ctx && canvas.width > 0 && canvas.height > 0) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      return;
+    }
+
+    if (video.readyState < 2 || video.videoWidth === 0) return;
+
     const origW = video.videoWidth;
     const origH = video.videoHeight;
     // iPhone 4K 動画等で Safari の Canvas メモリ上限を超えないよう端末上限長辺へ丸める
@@ -316,7 +334,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       drawH,
     );
 
-    if ((state.showSkeleton || state.highlightedMetric) && state.frames.length > 0) {
+    if (state.showSkeleton || state.highlightedMetric) {
       const pose = interpolateLandmarksAtTime(state.frames, mediaTimeSec);
       if (pose) {
         // 追尾クロップ領域へランドマークを再射影し、映像と完全同一座標系で描画する
@@ -977,7 +995,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     <video
                       key={videoUrl}
                       ref={videoRef}
-                      src={videoUrl}
+                      src={`${videoUrl}#t=0.001`}
                       className="video-decoder-backing"
                       playsInline
                       muted
@@ -1006,21 +1024,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onSeeked={(e) => {
                         if (isBusyRef.current) return;
                         const t = e.currentTarget.currentTime;
-                        const tokenAtSeeked = seekPaintTokenRef.current;
-                        // rVFC が未発火（同一フレーム着地・非対応ブラウザ）の場合のみ 1 rAF 後に確定描画する
-                        window.requestAnimationFrame(() => {
-                          if (
-                            isPlayingRef.current ||
-                            isBusyRef.current ||
-                            seekPaintTokenRef.current !== tokenAtSeeked
-                          ) {
-                            return;
-                          }
-                          if (Math.abs(lastMediaTimeRef.current - t) > 0.002) {
-                            renderOverlayAtTime(t);
-                            setCurrentTimeSec(t);
-                          }
-                        });
+                        // iOS Safari は停止中シークで rVFC が発火しない場合があるため、seeked 完了時に確実に同期描画する
+                        renderOverlayAtTime(t);
+                        setCurrentTimeSec(t);
                       }}
                       onPlay={() => setIsPlaying(true)}
                       onPause={() => setIsPlaying(false)}
@@ -1619,6 +1625,7 @@ const TrimRangeBar: React.FC<{
   onChangeEnd: (sec: number, shouldSeek: boolean) => void;
 }> = ({ durationSec, startSec, endSec, currentTimeSec, onChangeStart, onChangeEnd }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const draggingHandleRef = useRef<'start' | 'end' | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(null);
   const lastSeekMsRef = useRef(0);
 
@@ -1637,7 +1644,7 @@ const TrimRangeBar: React.FC<{
 
   const applyHandleSec = (handle: 'start' | 'end', rawSec: number, forceSeek: boolean) => {
     const now = performance.now();
-    const shouldSeek = forceSeek || now - lastSeekMsRef.current >= 70;
+    const shouldSeek = forceSeek || now - lastSeekMsRef.current >= 60;
     if (shouldSeek) lastSeekMsRef.current = now;
 
     if (handle === 'start') {
@@ -1651,25 +1658,28 @@ const TrimRangeBar: React.FC<{
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const sec = clientXToSec(e.clientX);
-    // 開始・終了ハンドルのうち指に近い方を自動選択（重なり時は進行方向を優先）
     const distStart = Math.abs(sec - startSec);
     const distEnd = Math.abs(sec - endSec);
     const chosen: 'start' | 'end' =
       distStart < distEnd || (distStart === distEnd && sec <= startSec) ? 'start' : 'end';
+    draggingHandleRef.current = chosen;
     setDraggingHandle(chosen);
     e.currentTarget.setPointerCapture(e.pointerId);
     applyHandleSec(chosen, sec, true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingHandle) return;
-    applyHandleSec(draggingHandle, clientXToSec(e.clientX), false);
+    const active = draggingHandleRef.current;
+    if (!active) return;
+    applyHandleSec(active, clientXToSec(e.clientX), false);
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingHandle) return;
+    const active = draggingHandleRef.current;
+    if (!active) return;
     const finalSec = clientXToSec(e.clientX);
-    applyHandleSec(draggingHandle, finalSec, true);
+    applyHandleSec(active, finalSec, true);
+    draggingHandleRef.current = null;
     setDraggingHandle(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
