@@ -96,7 +96,7 @@ describe('computeFrameMetrics', () => {
       upperTiltDeg: 14,
       shoulderTiltDeg: 5,
     });
-    const frame = computeFrameMetrics(pose, 1.25);
+    const frame = computeFrameMetrics(pose, 1.25, 'rear');
 
     expect(frame.detected).toBe(true);
     expect(frame.timeSec).toBe(1.25);
@@ -114,12 +114,12 @@ describe('computeFrameMetrics', () => {
     );
   });
 
-  it('正面撮り（front）と追い撮り（rear）で内傾角の左右符号が反転する', () => {
+  it('正面撮り（front）では内傾角の左右符号がスキーヤー本人基準へ反転する', () => {
     const pose = buildSyntheticPose({ lowerTiltDeg: 28, upperTiltDeg: 14 });
-    const frontFrame = computeFrameMetrics(pose, 1.0, 'front');
     const rearFrame = computeFrameMetrics(pose, 1.0, 'rear');
-    expect(frontFrame.bodyInclinationDeg).toBeGreaterThan(0);
-    expect(rearFrame.bodyInclinationDeg).toBeCloseTo(-frontFrame.bodyInclinationDeg, 1);
+    const frontFrame = computeFrameMetrics(pose, 1.0, 'front');
+    expect(rearFrame.bodyInclinationDeg).toBeGreaterThan(0);
+    expect(frontFrame.bodyInclinationDeg).toBeCloseTo(-rearFrame.bodyInclinationDeg, 1);
   });
 
   it('信頼度が低いランドマークは未検出として扱う', () => {
@@ -151,6 +151,7 @@ describe('detectTurns & summarizeRun', () => {
             kneeOffsetX: 0.04,
           }),
           t,
+          'rear',
         ),
       );
     }

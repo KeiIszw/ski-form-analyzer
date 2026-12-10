@@ -120,8 +120,8 @@ export function computeFrameMetrics(
   const hipMid = midpoint(lh, rh);
   const ankleMid = midpoint(la, ra);
 
-  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度。正面撮りを +1、追い撮りを -1 として左右を合わせる）
-  const viewSign = cameraView === 'rear' ? -1 : 1;
+  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度。正面撮りではスキーヤー本人の左右ターンに合わせて符号反転する）
+  const viewSign = cameraView === 'front' ? -1 : 1;
   const bodyInclinationDeg =
     viewSign * angleFromVerticalDeg(shoulderMid.x - ankleMid.x, shoulderMid.y - ankleMid.y);
 
