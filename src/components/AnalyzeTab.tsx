@@ -23,7 +23,11 @@ import {
   type DrawTool,
   type StrokeShape,
 } from '../lib/markup';
-import { drawSkeletonOnCanvas } from '../lib/skeletonDraw';
+import {
+  drawMetricAngleHighlight,
+  drawSkeletonOnCanvas,
+  type HighlightMetricKey,
+} from '../lib/skeletonDraw';
 import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
 import {
   IDENTITY_VIEWPORT,
@@ -79,6 +83,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
   const isBusyRef = useRef(false);
+  const isPlayingRef = useRef(false);
+  const lastMediaTimeRef = useRef(0);
 
   const [durationSec, setDurationSec] = useState(0);
   const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
@@ -86,6 +92,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [highlightedMetric, setHighlightedMetric] = useState<HighlightMetricKey | null>(null);
   const [showGauge, setShowGauge] = useState(true);
   const [centerTrack, setCenterTrack] = useState(true);
   const [trackZoom, setTrackZoom] = useState<1.0 | 1.35>(1.0);
@@ -117,6 +124,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const isAnyFullscreen = isFullscreen || isPseudoFullscreen;
   isBusyRef.current = isAnalyzing || isExporting;
+  isPlayingRef.current = isPlaying;
 
   // 動画切り替え時に実行中の解析・書き出しを安全に中断し状態を初期化する
   // `<video key={videoUrl} src={videoUrl} />` が新規マウントされるため、ここでは load() を重複呼び出ししない
@@ -134,6 +142,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setCurrentTimeSec(0);
     setIsPlaying(false);
     setTargetPoint(null);
+    setHighlightedMetric(null);
     setShapes([]);
     setDraftShape(null);
     setAngleBuffer([]);
@@ -242,6 +251,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     trackingCamera: [] as ReturnType<typeof buildSmoothedTrackingCamera>,
     centerTrack: true,
     showSkeleton: true,
+    highlightedMetric: null as HighlightMetricKey | null,
     busy: false,
   });
   syncRenderStateRef.current = {
@@ -249,14 +259,17 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     trackingCamera,
     centerTrack,
     showSkeleton,
+    highlightedMetric,
     busy: isAnalyzing || isExporting,
   };
 
   /**
    * 指定した実映像フレーム時刻（`mediaTime`）に合わせて追尾 transform と骨格 Canvas を即座に描画する。
-   * React 状態更新（1〜2フレーム遅延）をバイパスすることで再生中の骨格ズレを最小化する。
+   * React の style prop や state 再描画と競合しないよう、`.video-track-layer` の `transform` は
+   * この関数のみが単独で更新し、フレーム切替時の1フレーム逆戻りブレを防ぐ。
    */
   const renderOverlayAtTime = (mediaTimeSec: number) => {
+    lastMediaTimeRef.current = mediaTimeSec;
     const state = syncRenderStateRef.current;
     const vp =
       !state.busy && state.centerTrack && state.trackingCamera.length > 0
@@ -265,10 +278,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
     const layer = trackLayerRef.current;
     if (layer) {
-      layer.style.transform =
+      const nextTransform =
         vp.scale > 1.001
-          ? `scale(${vp.scale.toFixed(4)}) translate(${(-vp.cropX * 100).toFixed(3)}%, ${(-vp.cropY * 100).toFixed(3)}%)`
-          : '';
+          ? `scale(${vp.scale.toFixed(5)}) translate3d(${(-vp.cropX * 100).toFixed(4)}%, ${(-vp.cropY * 100).toFixed(4)}%, 0)`
+          : 'none';
+      if (layer.style.transform !== nextTransform) {
+        layer.style.transform = nextTransform;
+      }
     }
 
     const canvas = overlayCanvasRef.current;
@@ -286,10 +302,26 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
-    if (!state.busy && state.showSkeleton && state.frames.length > 0) {
+    if (!state.busy && (state.showSkeleton || state.highlightedMetric) && state.frames.length > 0) {
       const pose = interpolateLandmarksAtTime(state.frames, mediaTimeSec);
       if (pose) {
-        drawSkeletonOnCanvas(ctx, pose.landmarks, w, h, 0, 0.92, 1 / vp.scale);
+        if (state.showSkeleton) {
+          // 指標ハイライト中は通常骨格を少し抑えて、対象の3点と角度を際立たせる
+          const baseAlpha = state.highlightedMetric ? 0.42 : 0.92;
+          drawSkeletonOnCanvas(ctx, pose.landmarks, w, h, 0, baseAlpha, 1 / vp.scale);
+        }
+        if (state.highlightedMetric) {
+          drawMetricAngleHighlight(
+            ctx,
+            state.highlightedMetric,
+            pose.landmarks,
+            pose.nearestFrame,
+            w,
+            h,
+            0,
+            1 / vp.scale,
+          );
+        }
       }
     }
   };
@@ -366,10 +398,26 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   /** HUD 数値表示用の現在フレームメトリクス。 */
   const activeFrame: FrameMetrics | null = interpolatedPose?.nearestFrame ?? null;
 
-  // 停止中・シーク後・設定変更時にも骨格と追尾 transform を即時同期する
+  // 表示設定（骨格表示・追尾ズーム・ハイライト指標・解析結果など）の変更時に即時再描画する
+  // 再生中の時刻更新は rVFC 側が単独で担当し、ここでの二重描画・ブレを起こさない
   useEffect(() => {
+    const t = isPlayingRef.current ? lastMediaTimeRef.current : currentTimeSec;
+    renderOverlayAtTime(t);
+  }, [
+    isAnalyzing,
+    isExporting,
+    activeVideoRun,
+    trackingCamera,
+    centerTrack,
+    showSkeleton,
+    highlightedMetric,
+  ]);
+
+  // 停止中（シーク完了後など）に時刻が変化した際も同期する
+  useEffect(() => {
+    if (isPlayingRef.current) return;
     renderOverlayAtTime(currentTimeSec);
-  }, [isAnalyzing, isExporting, activeVideoRun, trackingCamera, centerTrack, showSkeleton, currentTimeSec]);
+  }, [currentTimeSec]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -482,14 +530,28 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       origH,
     );
 
-    if (showSkeleton && interpolatedPose) {
+    if ((showSkeleton || highlightedMetric) && interpolatedPose) {
       const projected: LandmarkPoint[] = interpolatedPose.landmarks.map((pt) => ({
         x: (pt.x - vp.cropX) / vp.cropW,
         y: (pt.y - vp.cropY) / vp.cropH,
         z: pt.z,
         visibility: pt.visibility,
       }));
-      drawSkeletonOnCanvas(ctx, projected, origW, origH, 0, 0.92, 1);
+      if (showSkeleton) {
+        drawSkeletonOnCanvas(ctx, projected, origW, origH, 0, highlightedMetric ? 0.42 : 0.92, 1);
+      }
+      if (highlightedMetric) {
+        drawMetricAngleHighlight(
+          ctx,
+          highlightedMetric,
+          projected,
+          interpolatedPose.nearestFrame,
+          origW,
+          origH,
+          0,
+          1,
+        );
+      }
     }
 
     for (const shape of shapes) {
@@ -500,6 +562,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       const pills = [
         `内傾 ${activeFrame.bodyInclinationDeg}°`,
         `外向傾 ${activeFrame.angulationDeg}°`,
+        `肩角度 ${activeFrame.shoulderTiltDeg}°`,
         `左膝 ${activeFrame.leftKneeFlexionDeg}°`,
         `右膝 ${activeFrame.rightKneeFlexionDeg}°`,
       ];
@@ -735,8 +798,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           ? v.duration
           : durationSec;
     const next = Math.max(minSec, Math.min(maxSec, v.currentTime + deltaSec));
+    // シーク先の映像フレームが実際にデコードされた onSeeked で骨格・ズームを更新し、1フレームブレを防ぐ
     v.currentTime = next;
-    setCurrentTimeSec(next);
   };
 
   const seekTo = (sec: number) => {
@@ -744,8 +807,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!v) return;
     const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
     const clamped = Math.max(0, Math.min(maxSec, sec));
+    if (Math.abs(v.currentTime - clamped) < 0.002) {
+      renderOverlayAtTime(clamped);
+      setCurrentTimeSec(clamped);
+      return;
+    }
     v.currentTime = clamped;
-    setCurrentTimeSec(clamped);
   };
 
   /** ゲージのドラッグ／タップ時に再生を止めて指定時刻へ滑らかにスクラブする。 */
@@ -825,17 +892,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
                     }
                   >
-                    <div
-                      ref={trackLayerRef}
-                      className="video-track-layer"
-                      style={
-                        activeViewport.scale > 1.001
-                          ? {
-                              transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
-                            }
-                          : undefined
-                      }
-                    >
+                    <div ref={trackLayerRef} className="video-track-layer">
                       <video
                         key={videoUrl}
                         ref={videoRef}
@@ -856,7 +913,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                             setIsPlaying(false);
                             return;
                           }
-                          if (v.paused) {
+                          if (v.paused && !v.seeking) {
                             renderOverlayAtTime(v.currentTime);
                             setCurrentTimeSec(v.currentTime);
                           }
@@ -894,11 +951,33 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   </div>
 
                   {!busy && activeFrame?.detected && (
-                    <div className="hud-overlay">
-                      <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
-                      <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                      <span className="hud-pill">左膝 {activeFrame.leftKneeFlexionDeg}°</span>
-                      <span className="hud-pill">右膝 {activeFrame.rightKneeFlexionDeg}°</span>
+                    <div className="hud-overlay" role="group" aria-label="フォーム角度ハイライト切替">
+                      {(
+                        [
+                          ['inclination', `内傾 ${activeFrame.bodyInclinationDeg}°`],
+                          ['angulation', `外向傾 ${activeFrame.angulationDeg}°`],
+                          ['shoulder', `肩角度 ${activeFrame.shoulderTiltDeg}°`],
+                          ['leftKnee', `左膝 ${activeFrame.leftKneeFlexionDeg}°`],
+                          ['rightKnee', `右膝 ${activeFrame.rightKneeFlexionDeg}°`],
+                        ] as ReadonlyArray<readonly [HighlightMetricKey, string]>
+                      ).map(([metricKey, label]) => {
+                        const isSelected = highlightedMetric === metricKey;
+                        return (
+                          <button
+                            key={metricKey}
+                            type="button"
+                            className={`hud-pill ${isSelected ? 'active' : ''}`}
+                            aria-pressed={isSelected}
+                            title="クリックで該当角度の3点を骨格上にハイライト表示／非表示"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setHighlightedMetric((prev) => (prev === metricKey ? null : metricKey));
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

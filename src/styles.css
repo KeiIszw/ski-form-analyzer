@@ -532,6 +532,7 @@ select {
   position: absolute;
   top: 8px;
   left: 8px;
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -539,12 +540,30 @@ select {
 }
 
 .hud-pill {
-  background: rgba(11, 18, 32, 0.78);
-  border: 1px solid rgba(148, 163, 184, 0.28);
+  appearance: none;
+  background: rgba(11, 18, 32, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  color: var(--text);
   border-radius: 8px;
-  padding: 3px 8px;
+  padding: 4px 8px;
   font-size: 0.74rem;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.hud-pill:hover {
+  background: rgba(22, 34, 56, 0.92);
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.hud-pill.active {
+  background: rgba(14, 116, 144, 0.88);
+  border-color: #38bdf8;
+  color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
 }
 
 /* 1本バーのデュアルサム・トリミングスライダー */
