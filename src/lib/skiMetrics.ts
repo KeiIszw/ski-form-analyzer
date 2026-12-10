@@ -142,7 +142,7 @@ export function computeFrameMetrics(
   const kneeFlexionDeg = (leftKneeDeg + rightKneeDeg) * 0.5;
 
   return {
-    timeSec: round2(timeSec),
+    timeSec: round3(timeSec),
     confidence: round2(avgConfidence),
     detected: true,
     bodyInclinationDeg: round1(bodyInclinationDeg),
@@ -162,7 +162,7 @@ export function computeFrameMetrics(
 /** 未検出フレーム用の既定オブジェクトを生成する。 */
 function createEmptyFrame(timeSec: number, confidence = 0): FrameMetrics {
   return {
-    timeSec: round2(timeSec),
+    timeSec: round3(timeSec),
     confidence: round2(confidence),
     detected: false,
     bodyInclinationDeg: 0,
@@ -504,6 +504,10 @@ function round1(v: number): number {
 
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
+}
+
+function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
 }
 
 function round4(v: number): number {

@@ -115,6 +115,27 @@ const landmarkerCache = new Map<string, Promise<PoseLandmarker>>();
 /** ONNX Runtime 環境設定を1度だけ適用したかのフラグ。 */
 let ortConfigured = false;
 
+/**
+ * ONNX Runtime Web の同一セッションへ並行 `run()` が走るのを防ぐ直列化キュー。
+ * 動画変更や再解析が直前の推論終了と重なっても WASM/WebGPU 側がデッドロックしないようにする。
+ */
+let ortRunTail: Promise<void> = Promise.resolve();
+
+/** ONNX 推論ブロックを直列実行する。 */
+async function withOrtLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = ortRunTail;
+  let release!: () => void;
+  ortRunTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 /** 解析進捗の通知ペイロード。 */
 export interface AnalysisProgress {
   /** 現在のフェーズ。 */
@@ -300,10 +321,12 @@ async function runDeimv2OnRegion(params: {
   );
 
   try {
-    const results = await detector.run({
-      [imgInputName]: imgTensor,
-      [sizeInputName]: sizeTensor,
-    });
+    const results = await withOrtLock(() =>
+      detector.run({
+        [imgInputName]: imgTensor,
+        [sizeInputName]: sizeTensor,
+      }),
+    );
     const labelsTensor = results[labelsOutName];
     const boxesTensor = results[boxesOutName];
     const scoresTensor = results[scoresOutName];
@@ -466,7 +489,9 @@ async function inferTopDownSingleFrame(params: {
 
   let landmarks: LandmarkPoint[] | null = null;
   try {
-    const poseResults = await runtime.pose.run({ [poseInputName]: poseTensor });
+    const poseResults = await withOrtLock(() =>
+      runtime.pose.run({ [poseInputName]: poseTensor }),
+    );
     if (runtime.poseKind === 'vitpose') {
       const hmName = runtime.pose.outputNames[0] ?? 'heatmaps';
       const hmTensor = poseResults[hmName];
@@ -630,38 +655,173 @@ export async function getPoseLandmarker(
 }
 
 /**
- * `<video>` 要素を指定時刻へシークし、デコード完了を待つ。
+ * `<video>` 要素を指定時刻へシークし、デコード済みフレームが Canvas へ確実に転送できる状態まで待つ。
+ *
+ * Safari / Chrome では `seeked` 直後に GPU 側のフレーム差し替えが1フレーム遅れる場合があるため、
+ * 2回の `requestAnimationFrame`（`seeked` 後に描画フレームが確定するまで）を挟む。
  */
-export async function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<void> {
-  const clamped = Math.max(0, Math.min(timeSec, Math.max(0, video.duration - 0.02)));
+export async function seekVideoTo(
+  video: HTMLVideoElement,
+  timeSec: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('解析がキャンセルされました。', 'AbortError');
+  }
+
+  const maxTime = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.02) : timeSec;
+  const clamped = Math.max(0, Math.min(timeSec, maxTime));
   if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
     return;
   }
 
   await new Promise<void>((resolve, reject) => {
-    const timeoutId = window.setTimeout(() => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      resolve();
-    }, 4000);
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      finish();
+    }, 5000);
 
     const onSeeked = () => {
-      cleanup();
-      requestAnimationFrame(() => resolve());
+      // 2フレーム待機してデコード済みピクセルが Canvas drawImage に反映されるのを待つ
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => finish());
+      });
     };
     const onError = () => {
-      cleanup();
-      reject(new Error('動画フレームのシークに失敗しました。'));
+      finish(new Error('動画フレームのシークに失敗しました。'));
+    };
+    const onAbort = () => {
+      finish(new DOMException('解析がキャンセルされました。', 'AbortError'));
     };
     const cleanup = () => {
       window.clearTimeout(timeoutId);
       video.removeEventListener('seeked', onSeeked);
       video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
     };
 
     video.addEventListener('seeked', onSeeked, { once: true });
     video.addEventListener('error', onError, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
     video.currentTime = clamped;
   });
+}
+
+/**
+ * 解析専用の非表示 `<video>` 要素を DOM へ一時接続して確実にデコード可能な状態（readyState >= 2）まで待つ。
+ *
+ * Safari / モバイルブラウザでは DOM に未接続の `<video>` に `src` を差し替えた際、
+ * `loadeddata` が発火せず永久待機になることがあるため、画面外へ一時マウントし `load()` とタイムアウトを明示する。
+ */
+async function loadAnalysisVideoElement(
+  videoUrl: string,
+  signal?: AbortSignal,
+): Promise<{ video: HTMLVideoElement; dispose: () => void }> {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.style.position = 'fixed';
+  video.style.left = '-9999px';
+  video.style.top = '-9999px';
+  video.style.width = '1px';
+  video.style.height = '1px';
+  video.style.opacity = '0';
+  video.style.pointerEvents = 'none';
+  document.body.appendChild(video);
+
+  const dispose = () => {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // 破棄時エラーは無視
+    }
+    if (video.parentNode) {
+      video.parentNode.removeChild(video);
+    }
+  };
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('解析がキャンセルされました。', 'AbortError'));
+        return;
+      }
+
+      let settled = false;
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      const timeoutId = window.setTimeout(() => {
+        // readyState >= 1 かつ映像サイズが取れていれば継続を試みる
+        if (video.readyState >= 1 && video.videoWidth > 0) {
+          finish();
+        } else {
+          finish(
+            new Error(
+              '動画の読み込みがタイムアウトしました。別形式（H.264 MP4）か再選択をお試しください。',
+            ),
+          );
+        }
+      }, 15000);
+
+      const onReady = () => {
+        if (video.readyState >= 2 && video.videoWidth > 0) {
+          finish();
+        }
+      };
+      const onError = () => {
+        finish(new Error('動画の読み込みに失敗しました。対応形式（MP4/MOV）か確認してください。'));
+      };
+      const onAbort = () => {
+        finish(new DOMException('解析がキャンセルされました。', 'AbortError'));
+      };
+      const cleanup = () => {
+        window.clearTimeout(timeoutId);
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('canplay', onReady);
+        video.removeEventListener('error', onError);
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      video.addEventListener('loadeddata', onReady);
+      video.addEventListener('canplay', onReady);
+      video.addEventListener('error', onError, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      // リスナー登録後に src を設定して load() を明示呼び出しする
+      video.src = videoUrl;
+      video.load();
+      onReady();
+    });
+
+    return { video, dispose };
+  } catch (err) {
+    dispose();
+    throw err;
+  }
 }
 
 /**
@@ -687,79 +847,61 @@ export async function analyzeVideoRange(
     throw new DOMException('解析がキャンセルされました。', 'AbortError');
   }
 
-  const video = document.createElement('video');
-  video.src = videoUrl;
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-
-  await new Promise<void>((resolve, reject) => {
-    video.onloadeddata = () => resolve();
-    video.onerror = () =>
-      reject(new Error('動画の読み込みに失敗しました。対応形式（MP4/MOV）か確認してください。'));
+  onProgress({
+    phase: 'loading-model',
+    percent: 8,
+    message: '動画フレームをデコード準備中…',
   });
 
-  const origWidth = video.videoWidth || 640;
-  const origHeight = video.videoHeight || 360;
+  const { video, dispose: disposeVideo } = await loadAnalysisVideoElement(videoUrl, signal);
 
-  const detCanvas = document.createElement('canvas');
-  detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
-  detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
-  const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+  try {
+    const origWidth = video.videoWidth || 640;
+    const origHeight = video.videoHeight || 360;
 
-  const cropCanvas = document.createElement('canvas');
-  cropCanvas.width = RTMPOSE_INPUT_WIDTH;
-  cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
-  const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+    const detCanvas = document.createElement('canvas');
+    detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
+    detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
+    const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
 
-  if (!detCtx || !cropCtx) {
-    throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
-  }
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = RTMPOSE_INPUT_WIDTH;
+    cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
-  const startSec = Math.max(0, settings.startSec);
-  const endSec = Math.min(video.duration, Math.max(startSec + 0.5, settings.endSec));
-  const stepSec = 1 / Math.max(4, settings.sampleFps);
-  const timestamps: number[] = [];
-  for (let t = startSec; t <= endSec + 1e-4; t += stepSec) {
-    timestamps.push(Math.min(t, endSec));
-  }
-
-  const frames: FrameMetrics[] = [];
-  let thumbnailDataUrl = '';
-  const thumbIndex = Math.floor(timestamps.length * 0.35);
-
-  let prevBox: DetectedBox | null = null;
-  let missedCount = 0;
-  let detBuffer: Float32Array | undefined;
-  let poseBuffer: Float32Array | undefined;
-
-  for (let i = 0; i < timestamps.length; i += 1) {
-    if (signal?.aborted) {
-      throw new DOMException('解析がキャンセルされました。', 'AbortError');
+    if (!detCtx || !cropCtx) {
+      throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
     }
 
-    const t = timestamps[i];
-    await seekVideoTo(video, t);
+    const startSec = Math.max(0, settings.startSec);
+    const endSec = Math.min(video.duration, Math.max(startSec + 0.5, settings.endSec));
+    const stepSec = 1 / Math.max(4, settings.sampleFps);
+    const timestamps: number[] = [];
+    for (let t = startSec; t <= endSec + 1e-4; t += stepSec) {
+      timestamps.push(Math.min(t, endSec));
+    }
 
-    let stepOut;
-    try {
-      stepOut = await inferTopDownSingleFrame({
-        runtime,
-        source: video,
-        origWidth,
-        origHeight,
-        detCanvas,
-        detCtx,
-        cropCtx,
-        prevBox,
-        missedCount,
-        targetHintNorm: settings.initialTargetPoint,
-        detBuffer,
-        poseBuffer,
-      });
-    } catch (err) {
-      if (runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu') {
-        runtime = await getTopDownRuntime(settings.modelVariant, true);
+    const frames: FrameMetrics[] = [];
+    let thumbnailDataUrl = '';
+    const thumbIndex = Math.floor(timestamps.length * 0.35);
+
+    let prevBox: DetectedBox | null = null;
+    let missedCount = 0;
+    let detBuffer: Float32Array | undefined;
+    let poseBuffer: Float32Array | undefined;
+
+    for (let i = 0; i < timestamps.length; i += 1) {
+      if (signal?.aborted) {
+        throw new DOMException('解析がキャンセルされました。', 'AbortError');
+      }
+
+      const t = timestamps[i];
+      await seekVideoTo(video, t, signal);
+      // 実際にデコード着地した時刻を記録することで、GOP 境界や 29.97fps 丸めによる骨格ズレを防ぐ
+      const actualTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : t;
+
+      let stepOut;
+      try {
         stepOut = await inferTopDownSingleFrame({
           runtime,
           source: video,
@@ -774,82 +916,102 @@ export async function analyzeVideoRange(
           detBuffer,
           poseBuffer,
         });
-      } else {
-        throw err;
+      } catch (err) {
+        if (runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu') {
+          runtime = await getTopDownRuntime(settings.modelVariant, true);
+          stepOut = await inferTopDownSingleFrame({
+            runtime,
+            source: video,
+            origWidth,
+            origHeight,
+            detCanvas,
+            detCtx,
+            cropCtx,
+            prevBox,
+            missedCount,
+            targetHintNorm: settings.initialTargetPoint,
+            detBuffer,
+            poseBuffer,
+          });
+        } else {
+          throw err;
+        }
       }
+
+      detBuffer = stepOut.detBuffer;
+      poseBuffer = stepOut.poseBuffer;
+
+      if (stepOut.detectedThisFrame) {
+        prevBox = stepOut.activeBox;
+        missedCount = 0;
+      } else if (stepOut.activeBox) {
+        missedCount += 1;
+      } else {
+        prevBox = null;
+        missedCount = 0;
+      }
+
+      if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
+        thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
+      }
+
+      const frameMetric = computeFrameMetrics(stepOut.landmarks, actualTimeSec);
+      if (stepOut.activeBox) {
+        frameMetric.bbox = {
+          x: Math.round((stepOut.activeBox.x1 / origWidth) * 10000) / 10000,
+          y: Math.round((stepOut.activeBox.y1 / origHeight) * 10000) / 10000,
+          width:
+            Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / origWidth) * 10000) / 10000,
+          height:
+            Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / origHeight) * 10000) / 10000,
+        };
+      }
+      frames.push(frameMetric);
+
+      const pct = 10 + Math.round(((i + 1) / timestamps.length) * 85);
+      const epTag =
+        runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu'
+          ? runtime.poseProvider === 'webgpu'
+            ? 'WebGPU'
+            : 'WebGPU+WASM'
+          : 'WASM';
+      onProgress({
+        phase: 'analyzing',
+        percent: pct,
+        message: `${spec.label} (${epTag}) 解析中 (${i + 1} / ${timestamps.length})`,
+      });
+
+      await new Promise<void>((r) => window.setTimeout(r, 0));
     }
 
-    detBuffer = stepOut.detBuffer;
-    poseBuffer = stepOut.poseBuffer;
+    // 稀にシーク着地時刻が前後した場合でも補間・ターン検出が壊れないよう昇順に整える
+    frames.sort((a, b) => a.timeSec - b.timeSec);
 
-    if (stepOut.detectedThisFrame) {
-      prevBox = stepOut.activeBox;
-      missedCount = 0;
-    } else if (stepOut.activeBox) {
-      missedCount += 1;
-    } else {
-      prevBox = null;
-      missedCount = 0;
-    }
-
-    if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
-      thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
-    }
-
-    const frameMetric = computeFrameMetrics(stepOut.landmarks, t);
-    if (stepOut.activeBox) {
-      frameMetric.bbox = {
-        x: Math.round((stepOut.activeBox.x1 / origWidth) * 10000) / 10000,
-        y: Math.round((stepOut.activeBox.y1 / origHeight) * 10000) / 10000,
-        width:
-          Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / origWidth) * 10000) / 10000,
-        height:
-          Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / origHeight) * 10000) / 10000,
-      };
-    }
-    frames.push(frameMetric);
-
-    const pct = 10 + Math.round(((i + 1) / timestamps.length) * 85);
-    const epTag =
-      runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu'
-        ? runtime.poseProvider === 'webgpu'
-          ? 'WebGPU'
-          : 'WebGPU+WASM'
-        : 'WASM';
     onProgress({
-      phase: 'analyzing',
-      percent: pct,
-      message: `${spec.label} (${epTag}) 解析中 (${i + 1} / ${timestamps.length})`,
+      phase: 'finalizing',
+      percent: 98,
+      message: 'ターン自動検出とコーチングを集計中…',
     });
 
-    await new Promise<void>((r) => window.setTimeout(r, 0));
+    const turns = detectTurns(frames);
+    const summary = summarizeRun(frames, turns);
+    const coaching = generateCoachingFeedback(summary);
+
+    return {
+      id: generateId(),
+      createdAt: new Date().toISOString(),
+      fileName,
+      rangeSec: { start: startSec, end: endSec },
+      videoSize: { width: origWidth, height: origHeight },
+      thumbnailDataUrl,
+      frames,
+      turns,
+      summary,
+      coaching,
+    };
+  } finally {
+    disposeVideo();
   }
-
-  onProgress({
-    phase: 'finalizing',
-    percent: 98,
-    message: 'ターン自動検出とコーチングを集計中…',
-  });
-
-  const turns = detectTurns(frames);
-  const summary = summarizeRun(frames, turns);
-  const coaching = generateCoachingFeedback(summary);
-
-  video.removeAttribute('src');
-  video.load();
-
-  return {
-    id: generateId(),
-    createdAt: new Date().toISOString(),
-    fileName,
-    rangeSec: { start: startSec, end: endSec },
-    videoSize: { width: origWidth, height: origHeight },
-    thumbnailDataUrl,
-    frames,
-    turns,
-    summary,
-    coaching,
-  };
 }
 
 /** サムネイル保存用に動画全体から軽量な JPEG Data URL を作成する。 */

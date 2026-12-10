@@ -7,7 +7,7 @@
  * DOM に依存しない純粋関数群として構成しているため、Vitest で決定的にテストできる。
  */
 
-import type { FrameMetrics } from '../types';
+import type { FrameMetrics, LandmarkPoint } from '../types';
 
 /** 再生時の任意時刻における正規化トリミング・ズーム視界（0〜1 座標系）。 */
 export interface TrackingViewport {
@@ -47,6 +47,18 @@ const SMOOTH_WINDOW_RADIUS = 4;
 /** ガウシアン平滑化の標準偏差（フレーム数）。 */
 const SMOOTH_SIGMA = 2.0;
 
+/** 再生時の任意時刻における骨格補間結果。 */
+export interface InterpolatedPose {
+  landmarks: LandmarkPoint[];
+  /** 補間に使った代表フレームのメトリクス（HUD 数値表示用）。 */
+  nearestFrame: FrameMetrics;
+}
+
+/** 骨格の線形補間を許可する最大フレーム間隔（秒）。これより長い未検出区間は無理に繋がない。 */
+const MAX_POSE_INTERPOLATION_GAP_SEC = 0.28;
+
+/** 補間できない端フレーム付近で単一フレーム表示を許可する最大時刻差（秒）。 */
+const MAX_SINGLE_FRAME_SNAP_SEC = 0.08;
 /** 全体表示（等倍）の基準ビューポート。 */
 export const IDENTITY_VIEWPORT: TrackingViewport = {
   cx: 0.5,
@@ -275,4 +287,91 @@ export function sampleTrackingViewport(
     a.cy + (b.cy - a.cy) * ratio,
     a.scale + (b.scale - a.scale) * ratio,
   );
+}
+
+/**
+ * 再生中の任意時刻 `timeSec` に合わせて、前後の解析済み骨格ランドマークを線形補間して返す。
+ *
+ * 12fps 間隔の解析結果を 30〜60fps の動画再生（特に 0.25x〜0.5x スロー再生）へ重ねる際、
+ * 最近傍スナップだけだとフレーム間で最大 ±42ms 骨格が遅れてズレるため、
+ * 隣接する検出フレーム間を時刻比で補間して動画の動きへ滑らかに追従させる。
+ */
+export function interpolateLandmarksAtTime(
+  frames: FrameMetrics[],
+  timeSec: number,
+): InterpolatedPose | null {
+  if (frames.length === 0) return null;
+
+  const detected: FrameMetrics[] = [];
+  for (const f of frames) {
+    if (f.detected && f.landmarks && f.landmarks.length >= 29) {
+      detected.push(f);
+    }
+  }
+  if (detected.length === 0) return null;
+
+  // 先頭より前・末尾より後は MAX_SINGLE_FRAME_SNAP_SEC 以内だけ表示し、離れた時刻に古い骨格を残さない
+  if (timeSec <= detected[0].timeSec) {
+    return detected[0].timeSec - timeSec <= MAX_SINGLE_FRAME_SNAP_SEC
+      ? { landmarks: detected[0].landmarks!, nearestFrame: detected[0] }
+      : null;
+  }
+  const last = detected[detected.length - 1];
+  if (timeSec >= last.timeSec) {
+    return timeSec - last.timeSec <= MAX_SINGLE_FRAME_SNAP_SEC
+      ? { landmarks: last.landmarks!, nearestFrame: last }
+      : null;
+  }
+
+  let lo = 0;
+  let hi = detected.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (detected[mid].timeSec <= timeSec) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const a = detected[lo];
+  const b = detected[hi];
+  const gap = b.timeSec - a.timeSec;
+  const distA = timeSec - a.timeSec;
+  const distB = b.timeSec - timeSec;
+  const nearestFrame = distA <= distB ? a : b;
+
+  // 長い欠損区間を跨ぐ場合は無理に補間せず、直近キーフレームの極近傍だけ表示する
+  if (gap > MAX_POSE_INTERPOLATION_GAP_SEC || gap <= 1e-6) {
+    return Math.min(distA, distB) <= MAX_SINGLE_FRAME_SNAP_SEC
+      ? { landmarks: nearestFrame.landmarks!, nearestFrame }
+      : null;
+  }
+
+  const ratio = clamp(distA / gap, 0, 1);
+  const lmA = a.landmarks!;
+  const lmB = b.landmarks!;
+  const count = Math.min(lmA.length, lmB.length);
+  const blended: LandmarkPoint[] = new Array(count);
+
+  for (let i = 0; i < count; i += 1) {
+    const pa = lmA[i];
+    const pb = lmB[i];
+    const va = pa.visibility ?? 0;
+    const vb = pb.visibility ?? 0;
+
+    // 両フレームで有効な関節だけ座標補間し、片側欠損の関節は非表示に落とす
+    if (va >= 0.25 && vb >= 0.25) {
+      blended[i] = {
+        x: pa.x + (pb.x - pa.x) * ratio,
+        y: pa.y + (pb.y - pa.y) * ratio,
+        z: pa.z + (pb.z - pa.z) * ratio,
+        visibility: va + (vb - va) * ratio,
+      };
+    } else {
+      blended[i] = { x: 0, y: 0, z: 0, visibility: 0 };
+    }
+  }
+
+  return { landmarks: blended, nearestFrame };
 }

@@ -6,10 +6,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import type { FrameMetrics } from '../types';
+import type { FrameMetrics, LandmarkPoint } from '../types';
 import {
   IDENTITY_VIEWPORT,
   buildSmoothedTrackingCamera,
+  interpolateLandmarksAtTime,
   sampleTrackingViewport,
 } from './trackingView';
 
@@ -69,5 +70,42 @@ describe('buildSmoothedTrackingCamera & sampleTrackingViewport', () => {
     const track = buildSmoothedTrackingCamera([makeFrame(0, null)], 1.0);
     expect(track).toHaveLength(0);
     expect(sampleTrackingViewport(track, 0.5)).toEqual(IDENTITY_VIEWPORT);
+  });
+});
+
+function makeLandmarkFrame(timeSec: number, x: number, y: number): FrameMetrics {
+  const landmarks: LandmarkPoint[] = Array.from({ length: 33 }, () => ({
+    x,
+    y,
+    z: 0,
+    visibility: 0.9,
+  }));
+  return {
+    timeSec,
+    confidence: 0.9,
+    detected: true,
+    bodyInclinationDeg: 15,
+    angulationDeg: 10,
+    shoulderTiltDeg: 3,
+    kneeFlexionDeg: 135,
+    hipCenter: { x, y },
+    landmarks,
+  };
+}
+
+describe('interpolateLandmarksAtTime', () => {
+  it('隣接する解析フレームの中間時刻で関節座標を線形補間する', () => {
+    const frames = [makeLandmarkFrame(1.0, 0.2, 0.4), makeLandmarkFrame(1.1, 0.4, 0.6)];
+    const res = interpolateLandmarksAtTime(frames, 1.05);
+    expect(res).not.toBeNull();
+    expect(res!.landmarks[11].x).toBeCloseTo(0.3, 4);
+    expect(res!.landmarks[11].y).toBeCloseTo(0.5, 4);
+  });
+
+  it('長い未検出ギャップ（0.28秒超）の中間では古い骨格を無理に表示しない', () => {
+    const frames = [makeLandmarkFrame(1.0, 0.2, 0.4), makeLandmarkFrame(2.0, 0.8, 0.6)];
+    expect(interpolateLandmarksAtTime(frames, 1.5)).toBeNull();
+    // ただしキーフレーム直近（0.05秒差）では表示する
+    expect(interpolateLandmarksAtTime(frames, 1.05)).not.toBeNull();
   });
 });

@@ -13,6 +13,7 @@ import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
 import {
   IDENTITY_VIEWPORT,
   buildSmoothedTrackingCamera,
+  interpolateLandmarksAtTime,
   sampleTrackingViewport,
 } from '../lib/trackingView';
 
@@ -67,14 +68,23 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 動画切り替え時にメタデータ・区間・初期ロックオン座標を初期化する
+  // 動画切り替え時に実行中の解析を安全に中断し、メタデータ・区間・初期ロックオン座標を初期化する
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsAnalyzing(false);
+    setProgress(null);
     setDurationSec(0);
     setVideoAspect(null);
     setCurrentTimeSec(0);
     setIsPlaying(false);
     setTargetPoint(null);
     setErrorMsg(null);
+    if (videoRef.current && videoUrl) {
+      videoRef.current.pause();
+      videoRef.current.currentTime = 0;
+      videoRef.current.load();
+    }
   }, [videoUrl]);
 
   // 再生速度の反映
@@ -110,22 +120,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     return sampleTrackingViewport(trackingCamera, currentTimeSec);
   }, [centerTrack, trackingCamera, currentTimeSec]);
 
-  /** 現在時刻に最も近い解析済みフレームを取得する。 */
-  const activeFrame: FrameMetrics | null = useMemo(() => {
+  /** 現在時刻に合わせて前後フレームから補間した骨格データと代表メトリクス。 */
+  const interpolatedPose = useMemo(() => {
     if (!currentRun || currentRun.frames.length === 0) return null;
-    let best = currentRun.frames[0];
-    let minDiff = Math.abs(best.timeSec - currentTimeSec);
-    for (const f of currentRun.frames) {
-      const d = Math.abs(f.timeSec - currentTimeSec);
-      if (d < minDiff) {
-        best = f;
-        minDiff = d;
-      }
-    }
-    return minDiff <= 0.35 ? best : null;
+    return interpolateLandmarksAtTime(currentRun.frames, currentTimeSec);
   }, [currentRun, currentTimeSec]);
 
-  // 動画の現在フレームに合わせて骨格オーバーレイを描画する（ズーム倍率に応じて線幅を補正）
+  /** HUD 数値表示用の現在フレームメトリクス。 */
+  const activeFrame: FrameMetrics | null = interpolatedPose?.nearestFrame ?? null;
+
+  // 動画の現在フレームに合わせて補間済み骨格オーバーレイを描画する（ズーム倍率に応じて線幅を補正）
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
     const video = videoRef.current;
@@ -142,10 +146,18 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
-    if (showSkeleton && activeFrame?.detected && activeFrame.landmarks) {
-      drawSkeletonOnCanvas(ctx, activeFrame.landmarks, w, h, 0, 0.92, 1 / activeViewport.scale);
+    if (showSkeleton && interpolatedPose) {
+      drawSkeletonOnCanvas(
+        ctx,
+        interpolatedPose.landmarks,
+        w,
+        h,
+        0,
+        0.92,
+        1 / activeViewport.scale,
+      );
     }
-  }, [activeFrame, showSkeleton, currentTimeSec, activeViewport.scale]);
+  }, [interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -195,22 +207,31 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         videoUrl,
         videoFileName || 'ski-run.mp4',
         settings,
-        (p) => setProgress(p),
+        (p) => {
+          // 動画切り替えで中断された旧ジョブの進捗で画面を上書きしない
+          if (!controller.signal.aborted) {
+            setProgress(p);
+          }
+        },
         controller.signal,
       );
-      onRunAnalyzed(run);
-      if (run.summary.detectionRatePct > 0) {
-        setCenterTrack(true);
+      if (!controller.signal.aborted) {
+        onRunAnalyzed(run);
+        if (run.summary.detectionRatePct > 0) {
+          setCenterTrack(true);
+        }
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if (!controller.signal.aborted && (err as Error).name !== 'AbortError') {
         setErrorMsg(
           err instanceof Error ? err.message : '解析中に予期しないエラーが発生しました。',
         );
       }
     } finally {
-      setIsAnalyzing(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        setIsAnalyzing(false);
+        abortRef.current = null;
+      }
     }
   };
 
@@ -258,6 +279,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 style={{ display: 'none' }}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = '';
                   if (file) onSelectVideo(file);
                 }}
               />
@@ -312,13 +334,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   }
                 >
                   <video
+                    key={videoUrl}
                     ref={videoRef}
                     src={videoUrl}
                     playsInline
                     muted
-                    preload="metadata"
+                    preload="auto"
                     onLoadedMetadata={handleLoadedMetadata}
                     onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                    onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
                     onPlay={() => setIsPlaying(true)}
                     onPause={() => setIsPlaying(false)}
                   />
