@@ -29,6 +29,7 @@ import {
   drawSkeletonOnCanvas,
   type HighlightMetricKey,
 } from '../lib/skeletonDraw';
+import { saveBlobWithShare, saveCanvasPngWithShare } from '../lib/saveMedia';
 import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
 import {
   IDENTITY_VIEWPORT,
@@ -325,18 +326,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         ? sampleTrackingViewport(state.trackingCamera, mediaTimeSec)
         : IDENTITY_VIEWPORT;
 
-    ctx.clearRect(0, 0, drawW, drawH);
-    ctx.drawImage(
-      video,
-      vp.cropX * origW,
-      vp.cropY * origH,
-      vp.cropW * origW,
-      vp.cropH * origH,
-      0,
-      0,
-      drawW,
-      drawH,
-    );
+    // WebKit の境界丸め揺れを防ぐため切り出し矩形を [0, origW]×[0, origH] 内へ厳密クランプし、
+    // 不透明な drawImage で全面上書きするため clearRect による一瞬の背面透過を避ける
+    const sx = Math.max(0, Math.min(origW - 1, vp.cropX * origW));
+    const sy = Math.max(0, Math.min(origH - 1, vp.cropY * origH));
+    const sw = Math.max(1, Math.min(origW - sx, vp.cropW * origW));
+    const sh = Math.max(1, Math.min(origH - sy, vp.cropH * origH));
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, drawW, drawH);
 
     if (state.showSkeleton || state.highlightedMetric) {
       const pose = interpolateLandmarksAtTime(state.frames, mediaTimeSec);
@@ -378,7 +374,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     let cancelled = false;
     let rvfcId: number | null = null;
     let rafId = 0;
+    let hasRvfcFired = false;
     let lastRvfcMs = 0;
+    const playStartMs = performance.now();
 
     const handleFrameTime = (mediaTime: number): boolean => {
       // シーク中や開始点への巻き戻し直後は、旧終端時刻で誤って即停止させない
@@ -401,6 +399,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (typeof v.requestVideoFrameCallback === 'function') {
       const onVideoFrame = (_now: DOMHighResTimeStamp, meta: { mediaTime: number }) => {
         if (cancelled) return;
+        hasRvfcFired = true;
         lastRvfcMs = performance.now();
         if (handleFrameTime(meta.mediaTime) && !cancelled) {
           rvfcId = v.requestVideoFrameCallback!(onVideoFrame);
@@ -410,10 +409,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
 
     const tick = () => {
-      if (cancelled) return;
+      if (cancelled || v.paused) return;
       const now = performance.now();
-      // rVFC が 45ms 以内に正常駆動していれば二重描画せず、途切れた場合のみ rAF で補完する
-      if (now - lastRvfcMs >= 45) {
+      // 0.25x/0.5x スロー再生時の正常なフレーム間隔（67〜133ms）を誤って停滞とみなさないよう、
+      // 再生速度に応じた十分な閾値を超えた場合だけ rAF フォールバックを動かす（Safari のフレーム間ブレ防止）
+      const rate = Math.max(0.2, v.playbackRate || 1);
+      const stallThresholdMs = Math.max(260, (1000 / 24 / rate) * 2.5);
+      const rvfcStalled = hasRvfcFired
+        ? now - lastRvfcMs >= stallThresholdMs
+        : now - playStartMs >= 160;
+      if (rvfcStalled) {
         if (!handleFrameTime(v.currentTime)) {
           return;
         }
@@ -674,22 +679,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
     const baseName = (videoFileName || 'ski-run').replace(/\.[^/.]+$/, '');
     const fileName = `${baseName}_${currentTimeSec.toFixed(1)}s.png`;
-    if (typeof out.toBlob === 'function') {
-      out.toBlob((blob) => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = fileName;
-        link.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      }, 'image/png');
-    } else {
-      const link = document.createElement('a');
-      link.href = out.toDataURL('image/png');
-      link.download = fileName;
-      link.click();
-    }
+    void saveCanvasPngWithShare(out, fileName);
   };
 
   const handleRunAnalysis = async () => {
@@ -785,13 +775,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       });
 
       if (!controller.signal.aborted) {
-        const downloadUrl = URL.createObjectURL(exported.blob);
         const baseName = (videoFileName || 'ski-run').replace(/\.[^/.]+$/, '');
-        const link = document.createElement('a');
-        link.href = downloadUrl;
-        link.download = `${baseName}_edgetrace.${exported.extension}`;
-        link.click();
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
+        const fileName = `${baseName}_edgetrace.${exported.extension}`;
+        const mime = exported.extension === 'mp4' ? 'video/mp4' : 'video/webm';
+        await saveBlobWithShare(exported.blob, fileName, mime);
       }
     } catch (err) {
       if (!controller.signal.aborted && (err as Error).name !== 'AbortError') {
@@ -971,6 +958,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const viewportHeightExpr = isAnyFullscreen ? '(100dvh - 88px)' : '62dvh';
   const busy = isAnalyzing || isExporting;
   const canLockOn = !(centerTrack && trackingCamera.length > 0);
+  const isCompositing = Boolean(
+    !busy &&
+      activeVideoRun &&
+      activeVideoRun.frames.length > 0 &&
+      ((centerTrack && trackingCamera.length > 0) || showSkeleton || highlightedMetric !== null),
+  );
 
   return (
     <>
@@ -1080,7 +1073,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onPause={() => setIsPlaying(false)}
                       onEnded={() => setIsPlaying(false)}
                     />
-                    <canvas ref={displayCanvasRef} className="video-composite-canvas" />
+                    <canvas
+                      ref={displayCanvasRef}
+                      className={`video-composite-canvas ${isCompositing ? 'is-compositing' : ''}`}
+                    />
 
                     <canvas
                       ref={markupCanvasRef}

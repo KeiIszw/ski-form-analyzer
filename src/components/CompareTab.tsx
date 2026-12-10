@@ -16,6 +16,7 @@ import {
   type DrawTool,
   type StrokeShape,
 } from '../lib/markup';
+import { saveCanvasPngWithShare } from '../lib/saveMedia';
 
 interface CompareTabProps {
   /** タブが現在表示中か（非表示時は自動一時停止・再表示時に Canvas を再計測する）。 */
@@ -500,10 +501,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     for (const s of shapes) {
       drawMarkupShape(ctx, s, out.width, out.height);
     }
-    const link = document.createElement('a');
-    link.href = out.toDataURL('image/png');
-    link.download = `edgetrace-markup-${timeSec.toFixed(1)}s.png`;
-    link.click();
+    void saveCanvasPngWithShare(out, `edgetrace-markup-${timeSec.toFixed(1)}s.png`);
   };
 
   const handleLoadedMetadata = () => {

@@ -521,6 +521,11 @@ select {
   z-index: 2;
 }
 
+/* 合成描画中は不透明背景にして Safari コンポジタが背面 <video> を一瞬透過表示するのを防ぐ */
+.video-composite-canvas.is-compositing {
+  background: #000;
+}
+
 .video-markup-canvas {
   z-index: 3;
 }
