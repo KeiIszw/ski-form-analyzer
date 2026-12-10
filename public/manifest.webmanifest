@@ -1,0 +1,18 @@
+{
+  "name": "EdgeTrace — スキーフォーム解析",
+  "short_name": "EdgeTrace",
+  "description": "ブラウザ完結・サーバー不要のスキー滑走フォームAI解析アプリ",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1220",
+  "theme_color": "#0b1220",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
