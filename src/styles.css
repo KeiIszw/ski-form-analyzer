@@ -228,6 +228,41 @@ select {
   color: var(--accent);
 }
 
+/* 再生コントロールバー（左: アイコン操作、中央: 表示切替、右端: 再生速度） */
+.playback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.playback-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-icon {
+  width: 36px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9px;
+}
+
+.btn-icon svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.playback-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
 .row {
   display: flex;
   flex-wrap: wrap;

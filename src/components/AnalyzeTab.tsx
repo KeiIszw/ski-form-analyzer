@@ -140,11 +140,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     return buildSmoothedTrackingCamera(activeVideoRun.frames, trackZoom);
   }, [activeVideoRun, trackZoom]);
 
-  /** 現在時刻の追尾ビューポート（追尾 OFF または未解析時は等倍全体）。 */
+  /** 現在時刻の追尾ビューポート（解析中・追尾 OFF・未解析時は等倍全体）。 */
   const activeViewport = useMemo(() => {
-    if (!centerTrack || trackingCamera.length === 0) return IDENTITY_VIEWPORT;
+    if (isAnalyzing || !centerTrack || trackingCamera.length === 0) return IDENTITY_VIEWPORT;
     return sampleTrackingViewport(trackingCamera, currentTimeSec);
-  }, [centerTrack, trackingCamera, currentTimeSec]);
+  }, [isAnalyzing, centerTrack, trackingCamera, currentTimeSec]);
 
   /** 現在時刻に合わせて前後フレームから補間した骨格データと代表メトリクス。 */
   const interpolatedPose = useMemo(() => {
@@ -172,7 +172,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
-    if (showSkeleton && interpolatedPose) {
+    if (!isAnalyzing && showSkeleton && interpolatedPose) {
       drawSkeletonOnCanvas(
         ctx,
         interpolatedPose.landmarks,
@@ -183,7 +183,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         1 / activeViewport.scale,
       );
     }
-  }, [interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale]);
+  }, [isAnalyzing, interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -214,6 +214,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const handleRunAnalysis = async () => {
     if (!videoUrl) return;
+    // 再解析時に再生中デコーダと競合しないよう即一時停止し、進行中ジョブがあれば中断する
+    abortRef.current?.abort();
+    if (videoRef.current) {
+      videoRef.current.pause();
+    }
+    setIsPlaying(false);
     setErrorMsg(null);
     setIsAnalyzing(true);
     const controller = new AbortController();
@@ -240,12 +246,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           }
         },
         controller.signal,
+        videoRef.current,
       );
       if (!controller.signal.aborted) {
         onRunAnalyzed(run);
         if (run.summary.detectionRatePct > 0) {
           setCenterTrack(true);
         }
+        // 解析終了後はすぐ確認再生できるよう開始位置へ戻す
+        seekTo(settings.startSec);
       }
     } catch (err) {
       if (!controller.signal.aborted && (err as Error).name !== 'AbortError') {
@@ -267,12 +276,26 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      void v.play();
+    if (!v || isAnalyzing) return;
+    if (v.paused || v.ended) {
+      if (v.ended || (Number.isFinite(v.duration) && v.currentTime >= v.duration - 0.05)) {
+        v.currentTime = startSec;
+      }
+      v.playbackRate = playbackRate;
+      void v.play().catch(() => {
+        setIsPlaying(false);
+      });
     } else {
       v.pause();
     }
+  };
+
+  const handleStop = () => {
+    const v = videoRef.current;
+    if (!v || isAnalyzing) return;
+    v.pause();
+    setIsPlaying(false);
+    seekTo(startSec);
   };
 
   const stepFrame = (deltaSec: number) => {
@@ -418,28 +441,67 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               )}
             </div>
 
-            <div className="row-between" style={{ marginTop: 10 }}>
-              <div className="row">
-                <button type="button" className="btn btn-sm" onClick={togglePlay}>
-                  {isPlaying ? '一時停止' : '再生'}
+            <div className="playback-bar">
+              <div className="playback-transport">
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  disabled={isAnalyzing}
+                  onClick={() => stepFrame(-FRAME_STEP_SEC)}
+                  aria-label="1コマ戻る"
+                  title="1コマ戻る"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="5" y="5" width="2.5" height="14" rx="1" />
+                    <path d="M18.5 5.6L9.5 12l9 6.4V5.6z" />
+                  </svg>
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => stepFrame(-FRAME_STEP_SEC)}>
-                  -1コマ
+                <button
+                  type="button"
+                  className={`btn btn-icon ${isPlaying ? 'btn-primary' : ''}`}
+                  disabled={isAnalyzing}
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? '一時停止' : '再生'}
+                  title={isPlaying ? '一時停止' : '再生'}
+                >
+                  {isPlaying ? (
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <rect x="6" y="5" width="4" height="14" rx="1" />
+                      <rect x="14" y="5" width="4" height="14" rx="1" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
+                    </svg>
+                  )}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => stepFrame(FRAME_STEP_SEC)}>
-                  +1コマ
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  disabled={isAnalyzing}
+                  onClick={handleStop}
+                  aria-label="停止（開始位置へ戻る）"
+                  title="停止（開始位置へ戻る）"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="6" width="12" height="12" rx="1.8" />
+                  </svg>
                 </button>
-                {[0.25, 0.5, 1.0].map((rate) => (
-                  <button
-                    key={rate}
-                    type="button"
-                    className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
-                    onClick={() => setPlaybackRate(rate)}
-                  >
-                    {rate}x
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  disabled={isAnalyzing}
+                  onClick={() => stepFrame(FRAME_STEP_SEC)}
+                  aria-label="1コマ進む"
+                  title="1コマ進む"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M5.5 5.6v12.8l9-6.4-9-6.4z" />
+                    <rect x="16.5" y="5" width="2.5" height="14" rx="1" />
+                  </svg>
+                </button>
               </div>
+
               <div className="row">
                 {trackingCamera.length > 0 && (
                   <>
@@ -469,6 +531,19 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   />
                   骨格表示
                 </label>
+              </div>
+
+              <div className="playback-speed-group" aria-label="再生速度">
+                {[0.25, 0.5, 1.0].map((rate) => (
+                  <button
+                    key={rate}
+                    type="button"
+                    className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
+                    onClick={() => setPlaybackRate(rate)}
+                  >
+                    {rate}x
+                  </button>
+                ))}
               </div>
             </div>
 

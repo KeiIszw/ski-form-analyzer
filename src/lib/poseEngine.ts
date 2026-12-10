@@ -826,6 +826,9 @@ export async function loadAnalysisVideoElement(
 
 /**
  * ローカル動画ファイルに対して区間指定の 2段階骨格解析を実行し、AnalyzedRun を返す。
+ *
+ * @param existingVideo すでに画面上にマウント済みの `<video>` 要素（渡した場合は複製せず再利用し、
+ *   Safari / Chrome で同一 Blob URL に対する多重デコーダ生成による再生フリーズを防ぐ）
  */
 export async function analyzeVideoRange(
   videoUrl: string,
@@ -833,6 +836,7 @@ export async function analyzeVideoRange(
   settings: AnalysisSettings,
   onProgress: (progress: AnalysisProgress) => void,
   signal?: AbortSignal,
+  existingVideo?: HTMLVideoElement | null,
 ): Promise<AnalyzedRun> {
   const spec = POSE_MODEL_SPECS[settings.modelVariant];
 
@@ -853,7 +857,25 @@ export async function analyzeVideoRange(
     message: '動画フレームをデコード準備中…',
   });
 
-  const { video, dispose: disposeVideo } = await loadAnalysisVideoElement(videoUrl, signal);
+  // 既存 <video> がデコード済みならそのまま再利用して多重デコーダ衝突を回避する
+  const canReuseExisting = Boolean(
+    existingVideo && existingVideo.readyState >= 2 && existingVideo.videoWidth > 0,
+  );
+  let video: HTMLVideoElement;
+  let disposeVideo: () => void;
+
+  if (canReuseExisting && existingVideo) {
+    existingVideo.pause();
+    video = existingVideo;
+    disposeVideo = () => {
+      // 画面表示用 <video> 自体は破棄せず、再生可能な停止状態に保つ
+      video.pause();
+    };
+  } else {
+    const loaded = await loadAnalysisVideoElement(videoUrl, signal);
+    video = loaded.video;
+    disposeVideo = loaded.dispose;
+  }
 
   try {
     const origWidth = video.videoWidth || 640;

@@ -150,34 +150,79 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
           <span>2動画の並列同期比較 & マークアップ</span>
         </div>
 
-        <div className="row" style={{ marginBottom: 10 }}>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!urlA && !urlB}
-            onClick={toggleSyncPlay}
-          >
-            {isPlaying ? '同時一時停止' : '同時再生'}
-          </button>
-          <button type="button" className="btn btn-sm" onClick={jumpToSyncStart}>
-            同期点へ戻す
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepBoth(-FRAME_STEP_SEC)}>
-            -1コマ
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepBoth(FRAME_STEP_SEC)}>
-            +1コマ
-          </button>
-          {[0.25, 0.5, 1.0].map((rate) => (
+        <div className="playback-bar" style={{ marginTop: 0, marginBottom: 10 }}>
+          <div className="playback-transport">
             <button
-              key={rate}
               type="button"
-              className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
-              onClick={() => setPlaybackRate(rate)}
+              className="btn btn-icon"
+              disabled={!urlA && !urlB}
+              onClick={() => stepBoth(-FRAME_STEP_SEC)}
+              aria-label="1コマ戻る"
+              title="1コマ戻る"
             >
-              {rate}x
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="5" y="5" width="2.5" height="14" rx="1" />
+                <path d="M18.5 5.6L9.5 12l9 6.4V5.6z" />
+              </svg>
             </button>
-          ))}
+            <button
+              type="button"
+              className={`btn btn-icon ${isPlaying ? 'btn-primary' : ''}`}
+              disabled={!urlA && !urlB}
+              onClick={toggleSyncPlay}
+              aria-label={isPlaying ? '同時一時停止' : '同時再生'}
+              title={isPlaying ? '同時一時停止' : '同時再生'}
+            >
+              {isPlaying ? (
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="6" y="5" width="4" height="14" rx="1" />
+                  <rect x="14" y="5" width="4" height="14" rx="1" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              disabled={!urlA && !urlB}
+              onClick={jumpToSyncStart}
+              aria-label="停止（同期点へ戻す）"
+              title="停止（同期点へ戻す）"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="1.8" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              disabled={!urlA && !urlB}
+              onClick={() => stepBoth(FRAME_STEP_SEC)}
+              aria-label="1コマ進む"
+              title="1コマ進む"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M5.5 5.6v12.8l9-6.4-9-6.4z" />
+                <rect x="16.5" y="5" width="2.5" height="14" rx="1" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="playback-speed-group" aria-label="再生速度">
+            {[0.25, 0.5, 1.0].map((rate) => (
+              <button
+                key={rate}
+                type="button"
+                className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
+                onClick={() => setPlaybackRate(rate)}
+              >
+                {rate}x
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="row">
@@ -513,7 +558,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
                   src={videoUrl}
                   playsInline
                   muted
-                  preload="auto"
+                  preload="metadata"
                   controls={drawTool === 'none'}
                   onLoadedMetadata={handleLoadedMetadata}
                   onTimeUpdate={(e) => setTimeSec(e.currentTarget.currentTime)}
