@@ -86,7 +86,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [endSec, setEndSec] = useState(15);
   const [sampleFps, setSampleFps] = useState(12);
   const [cameraView, setCameraView] = useState<CameraViewAngle>('rear');
-  const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('full');
+  const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('lite');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
@@ -160,19 +160,27 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   }, [isActive, isPlaying, videoRef]);
 
-  // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、追尾カメラと骨格を滑らかに更新する
+  // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、トリミング終端で自動停止する
   useEffect(() => {
     if (!isPlaying || !isActive) return;
     let rafId = 0;
     const tick = () => {
-      if (videoRef.current) {
-        setCurrentTimeSec(videoRef.current.currentTime);
+      const v = videoRef.current;
+      if (v) {
+        if (durationSec > 0 && v.currentTime >= endSec - 0.02) {
+          v.pause();
+          v.currentTime = endSec;
+          setCurrentTimeSec(endSec);
+          setIsPlaying(false);
+          return;
+        }
+        setCurrentTimeSec(v.currentTime);
       }
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, isActive, videoRef]);
+  }, [isPlaying, isActive, videoRef, endSec, durationSec]);
 
   /** 現在表示中の動画と一致する解析結果のみ動画オーバーレイ・追尾の対象とする。 */
   const activeVideoRun = runMatchesVideo ? currentRun : null;
@@ -415,8 +423,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const v = videoRef.current;
     if (!v || isAnalyzing || isExporting) return;
     if (v.paused || v.ended) {
-      if (v.ended || (Number.isFinite(v.duration) && v.currentTime >= v.duration - 0.05)) {
+      // トリミング区間外または終端にいる場合はトリミング開始位置から再生する
+      const trimEnd = durationSec > 0 ? endSec : v.duration || endSec;
+      if (v.ended || v.currentTime < startSec - 0.02 || v.currentTime >= trimEnd - 0.04) {
         v.currentTime = startSec;
+        setCurrentTimeSec(startSec);
       }
       v.playbackRate = playbackRate;
       void v.play().catch(() => {
@@ -439,8 +450,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const v = videoRef.current;
     if (!v || isAnalyzing || isExporting) return;
     v.pause();
-    const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
-    v.currentTime = Math.max(0, Math.min(maxSec, v.currentTime + deltaSec));
+    const minSec = durationSec > 0 ? startSec : 0;
+    const maxSec =
+      durationSec > 0
+        ? endSec
+        : Number.isFinite(v.duration) && v.duration > 0
+          ? v.duration
+          : durationSec;
+    const next = Math.max(minSec, Math.min(maxSec, v.currentTime + deltaSec));
+    v.currentTime = next;
+    setCurrentTimeSec(next);
   };
 
   const seekTo = (sec: number) => {
@@ -450,6 +469,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const clamped = Math.max(0, Math.min(maxSec, sec));
     v.currentTime = clamped;
     setCurrentTimeSec(clamped);
+  };
+
+  /** ゲージのドラッグ／タップ時に再生を止めて指定時刻へ滑らかにスクラブする。 */
+  const handleGaugeScrub = (sec: number, pauseIfPlaying: boolean) => {
+    const v = videoRef.current;
+    if (pauseIfPlaying && v && !v.paused) {
+      v.pause();
+      setIsPlaying(false);
+    }
+    seekTo(sec);
   };
 
   const rangeLength = Math.max(0, endSec - startSec);
@@ -537,7 +566,17 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         muted
                         preload="auto"
                         onLoadedMetadata={handleLoadedMetadata}
-                        onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                        onTimeUpdate={(e) => {
+                          const v = e.currentTarget;
+                          if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
+                            v.pause();
+                            v.currentTime = endSec;
+                            setCurrentTimeSec(endSec);
+                            setIsPlaying(false);
+                            return;
+                          }
+                          setCurrentTimeSec(v.currentTime);
+                        }}
                         onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
                         onPlay={() => setIsPlaying(true)}
                         onPause={() => setIsPlaying(false)}
@@ -557,18 +596,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     )}
                   </div>
 
-                  {!busy && (activeFrame?.detected || activeViewport.scale > 1.02) && (
+                  {!busy && activeFrame?.detected && (
                     <div className="hud-overlay">
-                      {activeViewport.scale > 1.02 && (
-                        <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
-                      )}
-                      {activeFrame?.detected && (
-                        <>
-                          <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
-                          <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                          <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
-                        </>
-                      )}
+                      <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
+                      <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
+                      <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
                     </div>
                   )}
                 </div>
@@ -581,7 +613,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     currentInclinationDeg={
                       activeFrame?.detected ? activeFrame.bodyInclinationDeg : null
                     }
-                    onSeek={seekTo}
+                    onScrub={handleGaugeScrub}
                     onClose={() => setShowGauge(false)}
                   />
                 )}
@@ -823,41 +855,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   }}
                 />
 
-                <div className="row" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busy}
-                    onClick={() => {
-                      const nextStart = Math.max(
-                        0,
-                        Math.min(currentTimeSec, Math.max(0, durationSec - 0.5)),
-                      );
-                      setStartSec(nextStart);
-                      if (endSec < nextStart + 0.5) {
-                        setEndSec(Math.min(durationSec, nextStart + 0.5));
-                      }
-                    }}
-                  >
-                    現在位置を開始点に
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busy}
-                    onClick={() => {
-                      const nextEnd = Math.min(durationSec, Math.max(0.5, currentTimeSec));
-                      setEndSec(nextEnd);
-                      if (startSec > nextEnd - 0.5) {
-                        setStartSec(Math.max(0, nextEnd - 0.5));
-                      }
-                    }}
-                  >
-                    現在位置を終了点に
-                  </button>
-                  <span className="muted">長さ: {rangeLength.toFixed(1)}秒</span>
-                </div>
-
                 {rangeLength > RECOMMENDED_MAX_RANGE_SEC && (
                   <div className="warning-banner" style={{ marginTop: 8 }}>
                     スマホでは {RECOMMENDED_MAX_RANGE_SEC} 秒以内に絞るとメモリ不足を防ぎ高速に解析できます。
@@ -879,19 +876,19 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     className="select-input"
                     value={cameraView}
                     onChange={(e) => setCameraView(e.target.value as CameraViewAngle)}
-                    aria-label="撮影視点（左右判定）"
+                    aria-label="撮影方向"
                   >
-                    <option value="rear">後ろ・画面基準（左傾=左ターン）</option>
-                    <option value="front">正面撮影（本人左右に反転補正）</option>
+                    <option value="rear">追い撮り（後ろから撮影）</option>
+                    <option value="front">正面・斜め前から撮影</option>
                   </select>
                   <select
                     className="select-input"
                     value={modelVariant}
                     onChange={(e) => setModelVariant(e.target.value as 'lite' | 'full')}
-                    aria-label="AIモデル精度"
+                    aria-label="AIモデル"
                   >
-                    <option value="full">DEIMv2-N + ViTPose-Base（最高精度・推奨）</option>
-                    <option value="lite">DEIMv2-N + RTMPose-M Body7（高速・足先付き）</option>
+                    <option value="lite">高速（推奨）</option>
+                    <option value="full">高精度</option>
                   </select>
                 </div>
 
@@ -977,7 +974,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 </div>
               </div>
               <div className="metric-box">
-                <div className="metric-label">膝屈曲 / 肩傾き</div>
+                <div className="metric-label">膝屈曲（左右平均） / 肩傾き</div>
                 <div className="metric-value">{currentRun.summary.avgKneeFlexionDeg}°</div>
                 <div className="metric-sub">
                   肩傾き {currentRun.summary.avgShoulderTiltDeg}°
@@ -1056,7 +1053,7 @@ const TrimRangeBar: React.FC<{
       <div className="trim-header">
         <strong>トリミング</strong>
         <span className="muted" style={{ fontVariantNumeric: 'tabular-nums' }}>
-          {startSec.toFixed(1)}s – {endSec.toFixed(1)}s
+          {startSec.toFixed(1)}s – {endSec.toFixed(1)}s（{Math.max(0, endSec - startSec).toFixed(1)}秒）
         </span>
       </div>
       <div className="trim-slider">
@@ -1101,16 +1098,18 @@ const TrimRangeBar: React.FC<{
 };
 
 /**
- * 動画の横に並べて表示する縦型の内傾角ゲージ／タイムライン（閉じるボタン付き）。
+ * 動画の横に並べて表示する縦型の内傾角ゲージ／タイムライン（タップ＆ドラッグでスクラブ・閉じるボタン付き）。
  */
 const VerticalInclinationGauge: React.FC<{
   frames: FrameMetrics[];
   turns: TurnSegment[];
   currentTimeSec: number;
   currentInclinationDeg: number | null;
-  onSeek: (sec: number) => void;
+  onScrub: (sec: number, pauseIfPlaying: boolean) => void;
   onClose: () => void;
-}> = ({ frames, turns, currentTimeSec, currentInclinationDeg, onSeek, onClose }) => {
+}> = ({ frames, turns, currentTimeSec, currentInclinationDeg, onScrub, onClose }) => {
+  const draggingRef = useRef(false);
+
   if (frames.length < 2) {
     return (
       <div className="vertical-gauge-panel">
@@ -1158,10 +1157,29 @@ const VerticalInclinationGauge: React.FC<{
   const cursorX =
     currentInclinationDeg !== null ? toX(currentInclinationDeg) : width / 2;
 
-  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    onSeek(minT + ratio * (maxT - minT));
+  const clientYToTime = (svg: SVGSVGElement, clientY: number): number => {
+    const rect = svg.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    return minT + ratio * (maxT - minT);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    draggingRef.current = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    onScrub(clientYToTime(e.currentTarget, e.clientY), true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingRef.current) return;
+    onScrub(clientYToTime(e.currentTarget, e.clientY), false);
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
   };
 
   const dirClass =
@@ -1207,10 +1225,22 @@ const VerticalInclinationGauge: React.FC<{
         <svg
           viewBox={`0 0 ${width} ${height}`}
           preserveAspectRatio="none"
-          style={{ width: '100%', height: '100%', display: 'block', cursor: 'pointer' }}
-          onClick={handleSvgClick}
-          role="img"
-          aria-label="縦型内傾角ゲージ（タップでシーク）"
+          style={{
+            width: '100%',
+            height: '100%',
+            display: 'block',
+            cursor: 'ns-resize',
+            touchAction: 'none',
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          role="slider"
+          aria-label="縦型内傾角ゲージ（ドラッグで再生位置を選択）"
+          aria-valuemin={minT}
+          aria-valuemax={maxT}
+          aria-valuenow={clampedTime}
         >
           {turns.map((turn) => (
             <rect

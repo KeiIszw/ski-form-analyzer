@@ -94,6 +94,7 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
         },
         controller.signal,
         sharedVideoRef.current,
+        currentRun?.frames,
       );
       if (!controller.signal.aborted) {
         setResult(output);

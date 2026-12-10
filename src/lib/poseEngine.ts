@@ -71,17 +71,18 @@ interface PoseModelSpec {
 
 /** モード別の第2段骨格推定モデル定義。 */
 const POSE_MODEL_SPECS: Record<'lite' | 'full', PoseModelSpec> = {
-  full: {
-    path: 'models/vitpose-base-u8-256x192.onnx',
-    kind: 'vitpose',
-    label: 'DEIMv2-N + ViTPose-Base',
-    preferWebGpu: false,
-  },
   lite: {
     path: 'models/rtmpose-m-halpe26-256x192.onnx',
     kind: 'rtmpose-simcc',
-    label: 'DEIMv2-N + RTMPose-M Body7',
-    preferWebGpu: true,
+    label: '高速モデル',
+    // 動的バッチの SimCC グラフは macOS WebGPU で不安定になり得るため WASM で安定・高速実行する
+    preferWebGpu: false,
+  },
+  full: {
+    path: 'models/vitpose-base-u8-256x192.onnx',
+    kind: 'vitpose',
+    label: '高精度モデル',
+    preferWebGpu: false,
   },
 };
 
@@ -193,14 +194,28 @@ async function createOrtSessionWithFallback(
     preferWebGpu && typeof navigator !== 'undefined' && 'gpu' in navigator;
 
   if (hasWebGpu) {
+    let webgpuTimer: number | undefined;
     try {
-      const session = await ort.InferenceSession.create(buffer, {
-        executionProviders: ['webgpu', 'wasm'],
-        graphOptimizationLevel: 'all',
+      const timeout = new Promise<never>((_, reject) => {
+        webgpuTimer = window.setTimeout(
+          () => reject(new Error('WebGPU 初期化タイムアウト')),
+          12000,
+        );
       });
+      const session = await Promise.race([
+        ort.InferenceSession.create(buffer, {
+          executionProviders: ['webgpu', 'wasm'],
+          graphOptimizationLevel: 'all',
+        }),
+        timeout,
+      ]);
       return { session, provider: 'webgpu' };
     } catch {
-      // 一部 GPU ドライバや Safari 環境では WebGPU 初期化に失敗するため WASM へフォールバックする
+      // 一部 GPU ドライバや Safari 環境では WebGPU 初期化が失敗・遅延するため WASM へフォールバックする
+    } finally {
+      if (webgpuTimer !== undefined) {
+        window.clearTimeout(webgpuTimer);
+      }
     }
   }
 
@@ -733,13 +748,15 @@ export async function loadAnalysisVideoElement(
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
+  // Safari / Chrome でフレームデコードが間引かれないよう、画面端の極小・ほぼ透明要素として可視領域に配置する
   video.style.position = 'fixed';
-  video.style.left = '-9999px';
-  video.style.top = '-9999px';
-  video.style.width = '1px';
-  video.style.height = '1px';
-  video.style.opacity = '0';
+  video.style.right = '0';
+  video.style.bottom = '0';
+  video.style.width = '2px';
+  video.style.height = '2px';
+  video.style.opacity = '0.01';
   video.style.pointerEvents = 'none';
+  video.style.zIndex = '-1';
   document.body.appendChild(video);
 
   const dispose = () => {

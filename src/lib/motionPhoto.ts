@@ -10,7 +10,7 @@
  *     （固定カメラ時は背景差分マスクも併用）を純粋 Canvas で実行することで停止・タイムアウトを根本解消する。
  */
 
-import type { LandmarkPoint, MotionPhotoOptions } from '../types';
+import type { FrameMetrics, LandmarkPoint, MotionPhotoOptions } from '../types';
 import {
   detectSkierPoseOnCanvas,
   loadAnalysisVideoElement,
@@ -18,6 +18,7 @@ import {
 } from './poseEngine';
 import { POSE_INDEX } from './skiMetrics';
 import type { DetectedBox } from './topDownPose';
+import { interpolateLandmarksAtTime } from './trackingView';
 
 /** Motion Photo の最大長辺ピクセル数（スマホの Canvas メモリ上限を考慮）。 */
 const MOTION_PHOTO_MAX_DIM = 1280;
@@ -57,13 +58,80 @@ export interface MotionPhotoResult {
 }
 
 /**
+ * 解析済みフレーム群から指定時刻に最も近い検出枠・補間済み骨格を取り出す。
+ * 解析直後に分解写真を生成する際、再推論を省いて高速かつ確実に合成するために使う。
+ */
+function lookupAnalyzedPoseAtTime(
+  frames: FrameMetrics[] | undefined,
+  timeSec: number,
+  width: number,
+  height: number,
+): { box: DetectedBox | null; landmarks: LandmarkPoint[] | null } | null {
+  if (!frames || frames.length === 0) return null;
+
+  let bestFrame: FrameMetrics | null = null;
+  let bestDiff = Infinity;
+  for (const f of frames) {
+    if (!f.bbox && !f.detected) continue;
+    const d = Math.abs(f.timeSec - timeSec);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestFrame = f;
+    }
+  }
+  if (!bestFrame || bestDiff > 0.2) return null;
+
+  const interp = interpolateLandmarksAtTime(frames, timeSec);
+  const landmarks = interp?.landmarks ?? (bestFrame.detected ? bestFrame.landmarks : null);
+
+  let box: DetectedBox | null = null;
+  if (bestFrame.bbox && bestFrame.bbox.width > 0.005 && bestFrame.bbox.height > 0.01) {
+    box = {
+      x1: bestFrame.bbox.x * width,
+      y1: bestFrame.bbox.y * height,
+      x2: (bestFrame.bbox.x + bestFrame.bbox.width) * width,
+      y2: (bestFrame.bbox.y + bestFrame.bbox.height) * height,
+      score: bestFrame.confidence || 0.8,
+    };
+  } else if (landmarks) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let count = 0;
+    for (const pt of landmarks) {
+      if ((pt.visibility ?? 0) < 0.25) continue;
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+      count += 1;
+    }
+    if (count >= 4 && maxX > minX && maxY > minY) {
+      const padX = (maxX - minX) * 0.25;
+      const padY = (maxY - minY) * 0.2;
+      box = {
+        x1: Math.max(0, (minX - padX) * width),
+        y1: Math.max(0, (minY - padY) * height),
+        x2: Math.min(width, (maxX + padX) * width),
+        y2: Math.min(height, (maxY + padY) * height),
+        score: bestFrame.confidence || 0.8,
+      };
+    }
+  }
+
+  return box || landmarks ? { box, landmarks } : null;
+}
+
+/**
  * 動画とオプションから多重露光風の Motion Photo を生成する。
  *
  * @param videoUrl ローカル動画の Blob URL
  * @param options 抽出区間・コマ数・レイアウト・軌跡表示オプション
  * @param onProgress 進捗通知コールバック（0〜100）
  * @param signal ユーザーによる中断用 AbortSignal
- * @param existingVideo すでにデコード済みの `<video>` 要素（多重デコーダ衝突回避のため再利用する）
+ * @param existingVideo 画面上で可視状態の `<video>` 要素（非表示 display:none の要素は使わない）
+ * @param analyzedFrames すでに解析済みのフレーム群（指定時は再推論を省略して高速合成する）
  */
 export async function generateMotionPhoto(
   videoUrl: string,
@@ -71,11 +139,16 @@ export async function generateMotionPhoto(
   onProgress?: (percent: number, message: string) => void,
   signal?: AbortSignal,
   existingVideo?: HTMLVideoElement | null,
+  analyzedFrames?: FrameMetrics[],
 ): Promise<MotionPhotoResult> {
   onProgress?.(5, '動画フレームを準備中…');
 
+  // display:none 配下（offsetParent === null）の <video> は Safari/Chrome でデコードが止まるため再利用しない
   const canReuseExisting = Boolean(
-    existingVideo && existingVideo.readyState >= 2 && existingVideo.videoWidth > 0,
+    existingVideo &&
+      existingVideo.offsetParent !== null &&
+      existingVideo.readyState >= 2 &&
+      existingVideo.videoWidth > 0,
   );
   let video: HTMLVideoElement;
   let disposeVideo: () => void;
@@ -172,8 +245,10 @@ export async function generateMotionPhoto(
         }
       }
 
-      // 高速かつ高精度な DEIMv2-N + RTMPose-M Body7 で枠と骨格を推定する
-      const topDown = await detectSkierPoseOnCanvas(frameCanvas, 'lite', prevBox);
+      // 解析済みフレームがあれば再利用し、未解析時のみ高速モデル（DEIMv2-N + RTMPose-M）で推論する
+      const cachedPose = lookupAnalyzedPoseAtTime(analyzedFrames, t, width, height);
+      const topDown: { box: DetectedBox | null; landmarks: LandmarkPoint[] | null } =
+        cachedPose ?? (await detectSkierPoseOnCanvas(frameCanvas, 'lite', prevBox));
       if (topDown.box) {
         prevBox = topDown.box;
       }
