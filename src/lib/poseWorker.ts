@@ -6,8 +6,9 @@
  * また、macOS 等で動画切替時に不安定になりやすい WebGPU を使わず Worker 内 WASM で安定実行する。
  */
 
-import * as ort from 'onnxruntime-web';
+import * as ort from 'onnxruntime-web/wasm';
 import type { LandmarkPoint } from '../types';
+import { fetchModelBytesWithCache } from './modelLoader';
 import {
   DEIMV2_COCO_INPUT_SIZE,
   RTMPOSE_INPUT_HEIGHT,
@@ -106,11 +107,7 @@ function getOrCreateSession(modelUrl: string): Promise<ort.InferenceSession> {
 
   ensureOrtEnv();
   const promise = (async () => {
-    const res = await fetch(modelUrl);
-    if (!res.ok) {
-      throw new Error(`ONNX モデルの読み込みに失敗しました (${res.status}): ${modelUrl}`);
-    }
-    const buffer = new Uint8Array(await res.arrayBuffer());
+    const buffer = await fetchModelBytesWithCache(modelUrl);
     return ort.InferenceSession.create(buffer, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',

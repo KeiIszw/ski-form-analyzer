@@ -15,9 +15,10 @@
  *      画面上の既存 `<video>` をそのまま再利用し、各フレームは `ImageBitmap` でゼロコピー転送後即解放する。
  */
 
-import * as ort from 'onnxruntime-web';
+import * as ort from 'onnxruntime-web/wasm';
 import type { AnalysisSettings, AnalyzedRun, FrameMetrics, LandmarkPoint } from '../types';
 import { getDevicePerformanceProfile } from './device';
+import { fetchModelBytesWithCache, resolveModelUrl } from './modelLoader';
 import {
   computeFrameMetrics,
   detectTurns,
@@ -46,12 +47,12 @@ import type { PoseModelKind, PoseWorkerRequest, PoseWorkerResponse } from './pos
 /** ONNX Runtime Web の WASM ランタイム配信元（package.json の onnxruntime-web バージョンと一致させる）。 */
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
-/** 第1段 人物検出モデル（DEIMv2-N COCO 640×640）の公開相対パス。 */
-const DEIMV2_MODEL_PATH = 'models/deimv2-n-coco-640.onnx';
+/** 第1段 人物検出モデル（DEIMv2-N COCO 640×640）のファイル名。 */
+const DEIMV2_MODEL_FILE = 'deimv2-n-coco-640.onnx';
 
 /** 第2段 骨格推定モデルの種別とメタデータ。 */
 interface PoseModelSpec {
-  path: string;
+  fileName: string;
   kind: PoseModelKind;
   label: string;
 }
@@ -59,12 +60,12 @@ interface PoseModelSpec {
 /** モード別の第2段骨格推定モデル定義。 */
 const POSE_MODEL_SPECS: Record<'lite' | 'full', PoseModelSpec> = {
   lite: {
-    path: 'models/rtmpose-m-halpe26-256x192.onnx',
+    fileName: 'rtmpose-m-halpe26-256x192.onnx',
     kind: 'rtmpose-simcc',
     label: '高速モデル',
   },
   full: {
-    path: 'models/vitpose-base-u8-256x192.onnx',
+    fileName: 'vitpose-base-u8-256x192.onnx',
     kind: 'vitpose',
     label: '高精度モデル',
   },
@@ -89,16 +90,6 @@ interface FrameInferenceOutput {
   activeBox: DetectedBox | null;
   detectedThisFrame: boolean;
   usedDetector: boolean;
-}
-
-/** アプリの BASE_URL と現在オリジンからモデル静的アセットの絶対 URL を解決する。 */
-function resolveAbsoluteAssetUrl(relativePath: string): string {
-  const base = import.meta.env.BASE_URL || '/';
-  const joined = `${base.endsWith('/') ? base : `${base}/`}${relativePath}`;
-  if (typeof window !== 'undefined' && window.location?.href) {
-    return new URL(joined, window.location.href).href;
-  }
-  return joined;
 }
 
 /** Worker + OffscreenCanvas + createImageBitmap による完全非ブロッキング推論が利用可能か判定する。 */
@@ -228,7 +219,8 @@ class PoseWorkerClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const id = this.nextId++;
-    await this.send({ type: 'init', id, detectorUrl, poseUrl, poseKind }, [], 90_000, signal);
+    // 初回のモバイル回線で R2 から 70〜100 MB のモデルを取得するケースを見込み 180 秒の余裕を持たせる
+    await this.send({ type: 'init', id, detectorUrl, poseUrl, poseKind }, [], 180_000, signal);
   }
 
   async inferFrame(params: {
@@ -307,11 +299,7 @@ function getFallbackSession(modelUrl: string): Promise<ort.InferenceSession> {
     fallbackOrtConfigured = true;
   }
   const p = (async () => {
-    const res = await fetch(modelUrl);
-    if (!res.ok) {
-      throw new Error(`ONNX モデルの読み込みに失敗しました (${res.status}): ${modelUrl}`);
-    }
-    const buffer = new Uint8Array(await res.arrayBuffer());
+    const buffer = await fetchModelBytesWithCache(modelUrl);
     return ort.InferenceSession.create(buffer, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
@@ -859,8 +847,8 @@ export async function analyzeVideoRange(
   existingVideo?: HTMLVideoElement | null,
 ): Promise<AnalyzedRun> {
   const spec = POSE_MODEL_SPECS[settings.modelVariant];
-  const detectorUrl = resolveAbsoluteAssetUrl(DEIMV2_MODEL_PATH);
-  const poseUrl = resolveAbsoluteAssetUrl(spec.path);
+  const detectorUrl = resolveModelUrl(DEIMV2_MODEL_FILE);
+  const poseUrl = resolveModelUrl(spec.fileName);
   const useWorker = supportsWorkerInference();
 
   onProgress({
