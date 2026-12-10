@@ -84,6 +84,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const isPlayingRef = useRef(false);
   const lastMediaTimeRef = useRef(0);
   const lockOnDraggingRef = useRef(false);
+  /** 終端からの再生再開直後に旧時刻で即自動停止しないための猶予期限（performance.now ms）。 */
+  const ignoreEndStopUntilRef = useRef(0);
+  /** 連続コマ送り中に未完了シークの目標時刻を保持し、連打時の取りこぼしを防ぐ。 */
+  const pendingSeekTargetRef = useRef<number | null>(null);
   /** 停止中シークの rVFC 発火を追跡し、同一シークでの重複描画を防ぐトークン。 */
   const seekPaintTokenRef = useRef(0);
   const pendingSeekRvfcRef = useRef<number | null>(null);
@@ -364,7 +368,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   };
 
-  // 再生中は requestVideoFrameCallback（未対応時は rAF）で実提示フレームの mediaTime へ直接同期描画する
+  // 再生中は requestVideoFrameCallback 優先＋rAF ウォッチドッグのハイブリッドで同期描画する
+  // iOS Safari で rVFC が一時停止・間引きされても rAF が即座に引き継ぎ、追従停止を防ぐ
   useEffect(() => {
     if (!isPlaying || !isActive) return;
     const v = videoRef.current as VideoFrameCallbackVideo | null;
@@ -373,9 +378,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     let cancelled = false;
     let rvfcId: number | null = null;
     let rafId = 0;
+    let lastRvfcMs = 0;
 
     const handleFrameTime = (mediaTime: number): boolean => {
-      if (durationSec > 0 && mediaTime >= endSec - 0.02) {
+      // シーク中や開始点への巻き戻し直後は、旧終端時刻で誤って即停止させない
+      const canCheckEnd = !v.seeking && performance.now() >= ignoreEndStopUntilRef.current;
+      if (canCheckEnd && durationSec > 0 && mediaTime >= endSec - 0.02) {
         v.pause();
         v.currentTime = endSec;
         renderOverlayAtTime(endSec);
@@ -383,28 +391,38 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         setIsPlaying(false);
         return false;
       }
-      renderOverlayAtTime(mediaTime);
-      setCurrentTimeSec(mediaTime);
+      if (!v.seeking) {
+        renderOverlayAtTime(mediaTime);
+        setCurrentTimeSec(mediaTime);
+      }
       return true;
     };
 
     if (typeof v.requestVideoFrameCallback === 'function') {
       const onVideoFrame = (_now: DOMHighResTimeStamp, meta: { mediaTime: number }) => {
         if (cancelled) return;
+        lastRvfcMs = performance.now();
         if (handleFrameTime(meta.mediaTime) && !cancelled) {
           rvfcId = v.requestVideoFrameCallback!(onVideoFrame);
         }
       };
       rvfcId = v.requestVideoFrameCallback(onVideoFrame);
-    } else {
-      const tick = () => {
-        if (cancelled) return;
-        if (handleFrameTime(v.currentTime) && !cancelled) {
-          rafId = window.requestAnimationFrame(tick);
-        }
-      };
-      rafId = window.requestAnimationFrame(tick);
     }
+
+    const tick = () => {
+      if (cancelled) return;
+      const now = performance.now();
+      // rVFC が 45ms 以内に正常駆動していれば二重描画せず、途切れた場合のみ rAF で補完する
+      if (now - lastRvfcMs >= 45) {
+        if (!handleFrameTime(v.currentTime)) {
+          return;
+        }
+      }
+      if (!cancelled) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    rafId = window.requestAnimationFrame(tick);
 
     return () => {
       cancelled = true;
@@ -837,16 +855,29 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const v = videoRef.current;
     if (!v || isAnalyzing || isExporting) return;
     if (v.paused || v.ended) {
+      pendingSeekTargetRef.current = null;
       // トリミング区間外または終端にいる場合はトリミング開始位置から再生する
       const trimEnd = durationSec > 0 ? endSec : v.duration || endSec;
-      if (v.ended || v.currentTime < startSec - 0.02 || v.currentTime >= trimEnd - 0.04) {
+      const needsRewind =
+        v.ended || v.currentTime < startSec - 0.02 || v.currentTime >= trimEnd - 0.05;
+      if (needsRewind) {
+        // 巻き戻し直後の非同期シーク中に旧終端時刻で即停止するのを防ぐ
+        ignoreEndStopUntilRef.current = performance.now() + 350;
         v.currentTime = startSec;
         setCurrentTimeSec(startSec);
       }
       v.playbackRate = playbackRate;
-      void v.play().catch(() => {
-        setIsPlaying(false);
-      });
+      const playPromise = v.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            // iOS Safari は play() 開始時に playbackRate を 1.0 へ戻すことがあるため再適用する
+            v.playbackRate = playbackRate;
+          })
+          .catch(() => {
+            setIsPlaying(false);
+          });
+      }
     } else {
       v.pause();
     }
@@ -861,7 +892,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   };
 
   /**
-   * 停止中のシーク／コマ送り時に、次フレームのデコード完了（rVFC）を待ってから
+   * 停止中のシーク／コマ送り時に、次フレームのデコード完了を待ってから
    * 単一 Canvas へ映像＋ズーム＋骨格を一括反映し、コマ送り時の一瞬ブレを防ぐ。
    */
   const seekWithAtomicPaint = (v: HTMLVideoElement, targetSec: number) => {
@@ -875,11 +906,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       pendingSeekRvfcRef.current = null;
     }
 
+    pendingSeekTargetRef.current = targetSec;
     const token = ++seekPaintTokenRef.current;
     if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
       pendingSeekRvfcRef.current = rvfcVideo.requestVideoFrameCallback((_now, meta) => {
         pendingSeekRvfcRef.current = null;
-        if (seekPaintTokenRef.current !== token || isBusyRef.current) return;
+        // シーク完了前に届いた旧フレームでは描画しない
+        if (seekPaintTokenRef.current !== token || isBusyRef.current || v.seeking) return;
         renderOverlayAtTime(meta.mediaTime);
         setCurrentTimeSec(meta.mediaTime);
       });
@@ -891,6 +924,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const v = videoRef.current;
     if (!v || isAnalyzing || isExporting) return;
     v.pause();
+    setIsPlaying(false);
     const minSec = durationSec > 0 ? startSec : 0;
     const maxSec =
       durationSec > 0
@@ -898,7 +932,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         : Number.isFinite(v.duration) && v.duration > 0
           ? v.duration
           : durationSec;
-    const next = Math.max(minSec, Math.min(maxSec, v.currentTime + deltaSec));
+    // シーク途中の連続タップでも基準時刻が戻らないよう直近目標時刻から加算する
+    const baseTime =
+      v.seeking && pendingSeekTargetRef.current !== null
+        ? pendingSeekTargetRef.current
+        : v.currentTime;
+    const next = Math.max(minSec, Math.min(maxSec, baseTime + deltaSec));
     seekWithAtomicPaint(v, next);
   };
 
@@ -907,7 +946,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!v) return;
     const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
     const clamped = Math.max(0, Math.min(maxSec, sec));
-    if (Math.abs(v.currentTime - clamped) < 0.002) {
+    if (!v.seeking && Math.abs(v.currentTime - clamped) < 0.002) {
+      pendingSeekTargetRef.current = null;
       renderOverlayAtTime(clamped);
       setCurrentTimeSec(clamped);
       return;
@@ -1010,9 +1050,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onTimeUpdate={(e) => {
                         if (isBusyRef.current) return;
                         const v = e.currentTarget;
-                        if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
+                        const canCheckEnd =
+                          !v.seeking && performance.now() >= ignoreEndStopUntilRef.current;
+                        if (canCheckEnd && !v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
                           v.pause();
                           v.currentTime = endSec;
+                          renderOverlayAtTime(endSec);
+                          setCurrentTimeSec(endSec);
                           setIsPlaying(false);
                           return;
                         }
@@ -1024,11 +1068,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onSeeked={(e) => {
                         if (isBusyRef.current) return;
                         const t = e.currentTarget.currentTime;
+                        pendingSeekTargetRef.current = null;
                         // iOS Safari は停止中シークで rVFC が発火しない場合があるため、seeked 完了時に確実に同期描画する
                         renderOverlayAtTime(t);
                         setCurrentTimeSec(t);
                       }}
-                      onPlay={() => setIsPlaying(true)}
+                      onPlay={(e) => {
+                        e.currentTarget.playbackRate = playbackRate;
+                        setIsPlaying(true);
+                      }}
                       onPause={() => setIsPlaying(false)}
                       onEnded={() => setIsPlaying(false)}
                     />

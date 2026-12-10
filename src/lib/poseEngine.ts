@@ -593,8 +593,8 @@ type VideoFrameCallbackVideo = HTMLVideoElement & {
  * `<video>` 要素を指定時刻へシークし、デコード済みフレームが描画可能な状態まで待った上で、
  * 実際に提示されたフレームの正確なタイムスタンプ（`mediaTime` 優先、未対応時は `currentTime`）を返す。
  *
- * `requestVideoFrameCallback` により Bフレームや 29.97fps の GOP 境界で起きる
- * `video.currentTime` と実デコードフレームの ±1フレーム誤差を解消する。
+ * iOS Safari 等では `seeked` より前に旧フレームの `requestVideoFrameCallback` が発火する場合があるため、
+ * `seeked` 完了を必須条件としつつ、目標時刻近傍で届いた `metadata.mediaTime` のみ採用する。
  */
 export async function seekVideoTo(
   video: HTMLVideoElement,
@@ -608,7 +608,7 @@ export async function seekVideoTo(
   const maxTime =
     Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.02) : timeSec;
   const clamped = Math.max(0, Math.min(timeSec, maxTime));
-  if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
+  if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2 && !video.seeking) {
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     return Number.isFinite(video.currentTime) ? video.currentTime : clamped;
   }
@@ -617,6 +617,8 @@ export async function seekVideoTo(
 
   return new Promise<number>((resolve, reject) => {
     let settled = false;
+    let seekedDone = false;
+    let matchedMediaTime: number | undefined;
     let rvfcHandle: number | null = null;
     let fallbackRaf1 = 0;
     let fallbackRaf2 = 0;
@@ -656,22 +658,40 @@ export async function seekVideoTo(
     };
 
     const timeoutId = window.setTimeout(() => {
-      finish(video.currentTime);
+      finish(matchedMediaTime ?? video.currentTime);
     }, 5000);
 
-    // シークで新フレームが提示された瞬間、正確なフレーム PTS (mediaTime) を受け取って即完了する
-    if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+    const scheduleRvfc = () => {
+      if (typeof rvfcVideo.requestVideoFrameCallback !== 'function' || settled) return;
       rvfcHandle = rvfcVideo.requestVideoFrameCallback((_now, metadata) => {
         rvfcHandle = null;
-        finish(metadata.mediaTime);
+        if (settled) return;
+        // 目標時刻近傍のフレームが届いた場合のみ PTS を記録（旧フレームの誤採用を防ぐ）
+        if (Math.abs(metadata.mediaTime - clamped) <= 0.15) {
+          matchedMediaTime = metadata.mediaTime;
+          if (seekedDone && !video.seeking) {
+            finish(matchedMediaTime);
+            return;
+          }
+        }
+        if (!settled) {
+          scheduleRvfc();
+        }
       });
-    }
+    };
+
+    scheduleRvfc();
 
     const onSeeked = () => {
-      // 同一フレーム着地などで rVFC が発火しない場合の安全フォールバック（2フレーム後に確定）
+      seekedDone = true;
+      if (matchedMediaTime !== undefined) {
+        finish(matchedMediaTime);
+        return;
+      }
+      // 2フレーム待って GPU 側のフレーム差し替えと rVFC 通知を待つ
       fallbackRaf1 = window.requestAnimationFrame(() => {
         fallbackRaf2 = window.requestAnimationFrame(() => {
-          finish(video.currentTime);
+          finish(matchedMediaTime ?? video.currentTime);
         });
       });
     };
@@ -898,11 +918,23 @@ export async function analyzeVideoRange(
     const profile = getDevicePerformanceProfile();
     const origWidth = video.videoWidth || 640;
     const origHeight = video.videoHeight || 360;
-    // 4K 動画等のスマホメモリ圧迫を防ぐため、Worker 転送用の ImageBitmap は端末上限長辺へ縮小する
+    // 4K 動画等のスマホメモリ圧迫を防ぎつつ、iOS Safari の createImageBitmap(video, resize) 未対応や
+    // 縦動画回転メタデータ無視を回避するため、メインスレッドの軽量作業 Canvas 経由で確実に縮小・回転反映する
     const inferScale = Math.min(1, profile.maxInferenceLongEdge / Math.max(origWidth, origHeight));
     const inferWidth = Math.max(16, Math.round(origWidth * inferScale));
     const inferHeight = Math.max(16, Math.round(origHeight * inferScale));
-    const needsBitmapResize = inferScale < 0.999;
+
+    let captureCanvas: HTMLCanvasElement | null = null;
+    let captureCtx: CanvasRenderingContext2D | null = null;
+    if (useWorker) {
+      captureCanvas = document.createElement('canvas');
+      captureCanvas.width = inferWidth;
+      captureCanvas.height = inferHeight;
+      captureCtx = captureCanvas.getContext('2d');
+      if (!captureCtx) {
+        throw new Error('フレーム転送用 Canvas コンテキストを初期化できませんでした。');
+      }
+    }
 
     // フォールバック経路のみメインスレッド作業用 Canvas を確保する
     let detCanvas: HTMLCanvasElement | null = null;
@@ -952,7 +984,7 @@ export async function analyzeVideoRange(
       }
 
       const t = timestamps[i];
-      // requestVideoFrameCallback から得た実デコードフレームの正確な PTS を記録し、GOP 境界ズレを防ぐ
+      // seeked + rVFC で実デコードフレームの正確な PTS を記録し、GOP 境界ズレ・旧フレーム誤取得を防ぐ
       const actualTimeSec = await seekVideoTo(video, t, signal);
 
       // 直前骨格の信頼度が高い間は DEIMv2-N をスキップし、骨格から予測したクロップ枠で直接第2段を回す
@@ -979,23 +1011,14 @@ export async function analyzeVideoRange(
       let stepOut: FrameInferenceOutput;
       let usedWidth = inferWidth;
       let usedHeight = inferHeight;
-      if (useWorker) {
-        let bitmap: ImageBitmap;
-        if (needsBitmapResize) {
-          try {
-            bitmap = await createImageBitmap(video, {
-              resizeWidth: inferWidth,
-              resizeHeight: inferHeight,
-              resizeQuality: 'medium',
-            });
-          } catch {
-            bitmap = await createImageBitmap(video);
-            usedWidth = origWidth;
-            usedHeight = origHeight;
-          }
-        } else {
-          bitmap = await createImageBitmap(video);
-        }
+      if (useWorker && captureCanvas && captureCtx) {
+        // Canvas へ1度描画してから createImageBitmap することで、iOS Safari でも
+        // 回転・リサイズ・実解像度一致が 100% 保証される
+        captureCtx.drawImage(video, 0, 0, inferWidth, inferHeight);
+        const bitmap = await createImageBitmap(captureCanvas);
+        usedWidth = bitmap.width || inferWidth;
+        usedHeight = bitmap.height || inferHeight;
+        const sizeMatches = usedWidth === inferWidth && usedHeight === inferHeight;
         stepOut = await workerClient.inferFrame({
           detectorUrl,
           poseUrl,
@@ -1003,10 +1026,10 @@ export async function analyzeVideoRange(
           bitmap,
           origWidth: usedWidth,
           origHeight: usedHeight,
-          prevBox: skipDetector && trackedBox && usedWidth === inferWidth ? trackedBox : prevBox,
+          prevBox: skipDetector && trackedBox && sizeMatches ? trackedBox : sizeMatches ? prevBox : null,
           missedCount,
           targetHintNorm: settings.initialTargetPoint ?? null,
-          skipDetector: skipDetector && usedWidth === inferWidth,
+          skipDetector: skipDetector && sizeMatches,
           signal,
         });
       } else {
