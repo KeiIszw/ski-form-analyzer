@@ -12,6 +12,8 @@ import { generateMotionPhoto, type MotionPhotoResult } from '../lib/motionPhoto'
 interface MotionPhotoTabProps {
   /** 解析タブと共有中の動画 URL。 */
   videoUrl: string | null;
+  /** 解析タブでデコード済みの `<video>` 参照（多重デコーダ衝突を避けるため再利用する）。 */
+  sharedVideoRef: React.RefObject<HTMLVideoElement | null>;
   /** 現在の解析結果（検出済みターンからワンタップ選択するために使用）。 */
   currentRun: AnalyzedRun | null;
   /** 外部（ターン一覧）から渡された初期区間。 */
@@ -20,6 +22,7 @@ interface MotionPhotoTabProps {
 
 export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
   videoUrl,
+  sharedVideoRef,
   currentRun,
   presetRange,
 }) => {
@@ -90,6 +93,7 @@ export const MotionPhotoTab: React.FC<MotionPhotoTabProps> = ({
           }
         },
         controller.signal,
+        sharedVideoRef.current,
       );
       if (!controller.signal.aborted) {
         setResult(output);

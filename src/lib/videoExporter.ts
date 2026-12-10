@@ -1,0 +1,250 @@
+/**
+ * 追尾ズーム・骨格オーバーレイ・角度 HUD を焼き込んだ解析動画の書き出しモジュール。
+ *
+ * Canvas + MediaRecorder を用いて、選択されたトリミング区間 `[startSec, endSec]` を
+ * MP4（Safari / 対応 Chrome）または WebM としてローカル書き出しする。
+ */
+
+import type { FrameMetrics, LandmarkPoint } from '../types';
+import { drawSkeletonOnCanvas } from './motionPhoto';
+import { seekVideoTo } from './poseEngine';
+import {
+  IDENTITY_VIEWPORT,
+  interpolateLandmarksAtTime,
+  sampleTrackingViewport,
+  type TrackingKeyframe,
+} from './trackingView';
+
+/** 書き出し動画の最大長辺ピクセル数（H.264 / VP9 エンコード負荷と画質のバランス）。 */
+const EXPORT_MAX_DIM = 1280;
+
+/** 動画書き出し結果。 */
+export interface ExportedVideoResult {
+  blob: Blob;
+  extension: 'mp4' | 'webm';
+}
+
+/** ブラウザが対応する最適な MediaRecorder MIME タイプを選択する。 */
+function pickSupportedVideoMimeType(): { mimeType: string; extension: 'mp4' | 'webm' } {
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('このブラウザは動画書き出し（MediaRecorder）に対応していません。');
+  }
+  const candidates: Array<{ mimeType: string; extension: 'mp4' | 'webm' }> = [
+    { mimeType: 'video/mp4;codecs=avc1.42E01E', extension: 'mp4' },
+    { mimeType: 'video/mp4', extension: 'mp4' },
+    { mimeType: 'video/webm;codecs=vp9', extension: 'webm' },
+    { mimeType: 'video/webm;codecs=vp8', extension: 'webm' },
+    { mimeType: 'video/webm', extension: 'webm' },
+  ];
+  for (const c of candidates) {
+    if (MediaRecorder.isTypeSupported(c.mimeType)) {
+      return c;
+    }
+  }
+  return { mimeType: '', extension: 'webm' };
+}
+
+/**
+ * トリミング区間の動画を、現在の追尾ズーム・骨格オーバーレイ設定のまま録画して Blob として返す。
+ */
+export async function exportAnnotatedVideo(params: {
+  video: HTMLVideoElement;
+  startSec: number;
+  endSec: number;
+  frames: FrameMetrics[];
+  trackingCamera: TrackingKeyframe[];
+  centerTrack: boolean;
+  showSkeleton: boolean;
+  onProgress?: (percent: number, message: string) => void;
+  signal?: AbortSignal;
+}): Promise<ExportedVideoResult> {
+  const {
+    video,
+    frames,
+    trackingCamera,
+    centerTrack,
+    showSkeleton,
+    onProgress,
+    signal,
+  } = params;
+
+  const { mimeType, extension } = pickSupportedVideoMimeType();
+  const origW = video.videoWidth || 640;
+  const origH = video.videoHeight || 360;
+  const scale = Math.min(1, EXPORT_MAX_DIM / Math.max(origW, origH));
+  // 動画エンコーダ互換のため偶数サイズへ丸める
+  const outW = Math.max(128, Math.round((origW * scale) / 2) * 2);
+  const outH = Math.max(128, Math.round((origH * scale) / 2) * 2);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('書き出し用 Canvas を初期化できませんでした。');
+  }
+
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : params.endSec;
+  const startSec = Math.max(0, Math.min(params.startSec, Math.max(0, duration - 0.1)));
+  const endSec = Math.min(duration, Math.max(startSec + 0.2, params.endSec));
+  const totalSpan = Math.max(0.2, endSec - startSec);
+
+  const savedTime = video.currentTime;
+  const savedRate = video.playbackRate;
+  const savedMuted = video.muted;
+
+  onProgress?.(2, '書き出し準備中…');
+  video.pause();
+  video.muted = true;
+  video.playbackRate = 1.0;
+  await seekVideoTo(video, startSec, signal);
+
+  const stream = canvas.captureStream(30);
+  const recorderOptions: MediaRecorderOptions = mimeType
+    ? { mimeType, videoBitsPerSecond: 5_000_000 }
+    : { videoBitsPerSecond: 5_000_000 };
+  const recorder = new MediaRecorder(stream, recorderOptions);
+  const chunks: BlobPart[] = [];
+
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) {
+      chunks.push(ev.data);
+    }
+  };
+
+  /** 1フレーム分の映像・追尾トリミング・骨格・角度 HUD を書き出し Canvas へ描画する。 */
+  const renderFrame = (timeSec: number) => {
+    const vp =
+      centerTrack && trackingCamera.length > 0
+        ? sampleTrackingViewport(trackingCamera, timeSec)
+        : IDENTITY_VIEWPORT;
+
+    ctx.clearRect(0, 0, outW, outH);
+    ctx.drawImage(
+      video,
+      vp.cropX * origW,
+      vp.cropY * origH,
+      vp.cropW * origW,
+      vp.cropH * origH,
+      0,
+      0,
+      outW,
+      outH,
+    );
+
+    const pose = frames.length > 0 ? interpolateLandmarksAtTime(frames, timeSec) : null;
+    if (showSkeleton && pose) {
+      // 追尾トリミング領域に合わせてランドマークを 0〜1 出力座標へ再射影する
+      const projected: LandmarkPoint[] = pose.landmarks.map((pt) => ({
+        x: (pt.x - vp.cropX) / vp.cropW,
+        y: (pt.y - vp.cropY) / vp.cropH,
+        z: pt.z,
+        visibility: pt.visibility,
+      }));
+      drawSkeletonOnCanvas(ctx, projected, outW, outH, 0, 0.92, 1);
+    }
+
+    if (pose?.nearestFrame.detected) {
+      const f = pose.nearestFrame;
+      const pills = [
+        `内傾 ${f.bodyInclinationDeg}°`,
+        `外向傾 ${f.angulationDeg}°`,
+        `膝 ${f.kneeFlexionDeg}°`,
+      ];
+      ctx.save();
+      const fontSize = Math.max(13, Math.round(outW / 54));
+      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      let curX = 12;
+      const pillY = 12;
+      const pillH = fontSize + 10;
+      for (const text of pills) {
+        const tw = ctx.measureText(text).width + 14;
+        ctx.fillStyle = 'rgba(11, 18, 32, 0.78)';
+        ctx.fillRect(curX, pillY, tw, pillH);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(text, curX + 7, pillY + fontSize + 2);
+        curX += tw + 6;
+      }
+      ctx.restore();
+    }
+  };
+
+  try {
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      let rafId = 0;
+      let finished = false;
+
+      const stopRecording = (abortErr?: Error) => {
+        if (finished) return;
+        finished = true;
+        if (rafId) window.cancelAnimationFrame(rafId);
+        video.pause();
+        signal?.removeEventListener('abort', onAbort);
+
+        if (abortErr) {
+          try {
+            if (recorder.state !== 'inactive') recorder.stop();
+          } catch {
+            // 無視
+          }
+          reject(abortErr);
+          return;
+        }
+
+        recorder.onstop = () => {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        };
+        recorder.onerror = () => {
+          reject(new Error('動画のエンコード中にエラーが発生しました。'));
+        };
+
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        } else {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        }
+      };
+
+      const onAbort = () => {
+        stopRecording(new DOMException('動画の書き出しがキャンセルされました。', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const step = () => {
+        if (finished) return;
+        const t = video.currentTime;
+        renderFrame(t);
+        const pct = Math.min(99, Math.max(5, Math.round(((t - startSec) / totalSpan) * 95) + 4));
+        onProgress?.(pct, `動画を書き出し中… (${pct}%)`);
+
+        if (t >= endSec - 0.02 || video.ended) {
+          stopRecording();
+          return;
+        }
+        rafId = window.requestAnimationFrame(step);
+      };
+
+      renderFrame(startSec);
+      recorder.start(250);
+      video
+        .play()
+        .then(() => {
+          rafId = window.requestAnimationFrame(step);
+        })
+        .catch(() => {
+          stopRecording(new Error('書き出し用の動画再生を開始できませんでした。'));
+        });
+    });
+
+    onProgress?.(100, '動画書き出し完了');
+    return { blob, extension };
+  } finally {
+    stream.getTracks().forEach((tr) => tr.stop());
+    video.pause();
+    video.playbackRate = savedRate;
+    video.muted = savedMuted;
+    if (Number.isFinite(savedTime)) {
+      video.currentTime = savedTime;
+    }
+  }
+}

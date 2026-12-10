@@ -1,7 +1,7 @@
 /**
  * 「履歴・進捗（History）」タブコンポーネント。
  *
- * IndexedDB に保存された過去の解析ラン一覧、総合スコア・対称性スコアの推移グラフ、
+ * IndexedDB に保存された過去の解析ラン一覧、左右対称性の推移グラフ、
  * 過去データの再表示および削除を提供する。
  */
 
@@ -21,10 +21,9 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ runs, onOpenRun, onDelet
   if (runs.length === 0) {
     return (
       <div className="card">
-        <div className="card-title">解析履歴・シーズン進捗</div>
+        <div className="card-title">解析履歴</div>
         <p className="muted">
-          まだ保存された解析履歴がありません。「解析」タブで動画を解析すると自動的にこの端末の
-          IndexedDB に保存されます。
+          まだ保存された解析履歴がありません。「解析」タブで動画を解析すると自動的に保存されます。
         </p>
       </div>
     );
@@ -38,8 +37,8 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ runs, onOpenRun, onDelet
       {chronological.length >= 2 && (
         <div className="card">
           <div className="card-title">
-            <span>スコア推移（直近 {chronological.length} ラン）</span>
-            <span className="muted">青: 総合 / 緑: 左右対称性</span>
+            <span>左右対称性の推移（直近 {chronological.length} ラン）</span>
+            <span className="muted">緑: 対称性 (%)</span>
           </div>
           <ProgressTrendChart runs={chronological} />
         </div>
@@ -48,7 +47,6 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ runs, onOpenRun, onDelet
       <div className="card">
         <div className="card-title">
           <span>保存済みラン一覧（{runs.length} 件）</span>
-          <span className="muted">端末ローカル保存</span>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {runs.map((run) => (
@@ -73,9 +71,9 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ runs, onOpenRun, onDelet
                   </span>
                 </div>
                 <div className="muted" style={{ margin: '3px 0 6px' }}>
-                  総合 <strong>{run.summary.overallScore}</strong>点 / 対称性{' '}
-                  <strong>{run.summary.symmetryScore}%</strong> / {run.summary.turnCount}ターン /
-                  外向傾 {run.summary.avgAngulationDeg}°
+                  <strong>{run.summary.turnCount}</strong>ターン（左 {run.summary.leftTurnCount} / 右{' '}
+                  {run.summary.rightTurnCount}）・対称性 <strong>{run.summary.symmetryScore}%</strong>
+                  ・外向傾 {run.summary.avgAngulationDeg}°
                 </div>
                 <div className="row">
                   <button type="button" className="btn btn-sm" onClick={() => onOpenRun(run)}>
@@ -98,10 +96,10 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ runs, onOpenRun, onDelet
   );
 };
 
-/** 総合スコアと左右対称性スコアの推移を描く SVG 折れ線グラフ。 */
+/** 左右対称性の推移を描く SVG 折れ線グラフ。 */
 const ProgressTrendChart: React.FC<{ runs: AnalyzedRun[] }> = ({ runs }) => {
   const width = 600;
-  const height = 140;
+  const height = 130;
   const padX = 20;
   const padY = 16;
 
@@ -110,9 +108,6 @@ const ProgressTrendChart: React.FC<{ runs: AnalyzedRun[] }> = ({ runs }) => {
   const toY = (score: number) =>
     height - padY - (Math.max(0, Math.min(100, score)) / 100) * (height - padY * 2);
 
-  const overallPath = runs
-    .map((r, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(r.summary.overallScore).toFixed(1)}`)
-    .join(' ');
   const symmetryPath = runs
     .map((r, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(r.summary.symmetryScore).toFixed(1)}`)
     .join(' ');
@@ -122,7 +117,7 @@ const ProgressTrendChart: React.FC<{ runs: AnalyzedRun[] }> = ({ runs }) => {
       viewBox={`0 0 ${width} ${height}`}
       style={{ width: '100%', height: 'auto', display: 'block' }}
       role="img"
-      aria-label="スコア推移グラフ"
+      aria-label="左右対称性の推移グラフ"
     >
       {[25, 50, 75].map((lv) => (
         <line
@@ -134,10 +129,9 @@ const ProgressTrendChart: React.FC<{ runs: AnalyzedRun[] }> = ({ runs }) => {
           stroke="rgba(148, 163, 184, 0.16)"
         />
       ))}
-      <path d={overallPath} fill="none" stroke="#38bdf8" strokeWidth={2.5} />
-      <path d={symmetryPath} fill="none" stroke="#34d399" strokeWidth={2} strokeDasharray="5 3" />
+      <path d={symmetryPath} fill="none" stroke="#34d399" strokeWidth={2.5} />
       {runs.map((r, i) => (
-        <circle key={r.id} cx={toX(i)} cy={toY(r.summary.overallScore)} r={4} fill="#38bdf8" />
+        <circle key={r.id} cx={toX(i)} cy={toY(r.summary.symmetryScore)} r={4} fill="#34d399" />
       ))}
     </svg>
   );

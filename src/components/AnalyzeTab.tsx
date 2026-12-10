@@ -1,9 +1,9 @@
 /**
  * 「解析（Analyze）」タブコンポーネント。
  *
- * ローカル動画の選択 → 解析区間のトリミング → ブラウザ内 AI 骨格解析 →
- * オーバーレイ付きスロー再生・時系列グラフ・ターン一覧・コーチング表示・履歴保存
- * までの一連のフローを提供する。
+ * ローカル動画の選択 → トリミング → ブラウザ内 AI 骨格解析 →
+ * 追尾ズーム・骨格オーバーレイ・縦型内傾角ゲージ付きスロー再生・全画面表示・動画書き出し・
+ * ターン一覧表示までの一連のフローを提供する。
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -22,6 +22,7 @@ import {
   interpolateLandmarksAtTime,
   sampleTrackingViewport,
 } from '../lib/trackingView';
+import { exportAnnotatedVideo } from '../lib/videoExporter';
 
 interface AnalyzeTabProps {
   /** タブが現在表示中か（非表示時は動画再生と rAF ループを一時停止する）。 */
@@ -30,6 +31,8 @@ interface AnalyzeTabProps {
   videoUrl: string | null;
   /** 共有中の動画ファイル名。 */
   videoFileName: string;
+  /** 分解写真タブと共有する `<video>` 要素の参照（多重デコーダ競合を防ぐ）。 */
+  sharedVideoRef: React.RefObject<HTMLVideoElement | null>;
   /** 動画選択時のコールバック。 */
   onSelectVideo: (file: File) => void;
   /** 現在の解析結果。 */
@@ -52,16 +55,19 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   isActive,
   videoUrl,
   videoFileName,
+  sharedVideoRef,
   onSelectVideo,
   currentRun,
   runMatchesVideo,
   onRunAnalyzed,
   onJumpToMotionPhoto,
 }) => {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoRef = sharedVideoRef;
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   const [durationSec, setDurationSec] = useState(0);
   const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
@@ -69,9 +75,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [showGauge, setShowGauge] = useState(true);
   const [centerTrack, setCenterTrack] = useState(true);
   const [trackZoom, setTrackZoom] = useState<1.0 | 1.35>(1.0);
   const [targetPoint, setTargetPoint] = useState<{ x: number; y: number } | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
 
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(15);
@@ -81,14 +90,24 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [progress, setProgress] = useState<AnalysisProgress | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ percent: number; message: string } | null>(
+    null,
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 動画切り替え時に実行中の解析を安全に中断し、メタデータ・区間・初期ロックオン座標を初期化する
+  const isAnyFullscreen = isFullscreen || isPseudoFullscreen;
+
+  // 動画切り替え時に実行中の解析・書き出しを安全に中断し状態を初期化する
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
     setIsAnalyzing(false);
     setProgress(null);
+    setIsExporting(false);
+    setExportProgress(null);
     setDurationSec(0);
     setVideoAspect(null);
     setCurrentTimeSec(0);
@@ -100,14 +119,38 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       videoRef.current.currentTime = 0;
       videoRef.current.load();
     }
-  }, [videoUrl]);
+  }, [videoUrl, videoRef]);
+
+  // ブラウザの Fullscreen API 状態変化と Esc 終了を React 状態へ同期する
+  useEffect(() => {
+    const onFsChange = () => {
+      const fsEl =
+        document.fullscreenElement ??
+        (document as Document & { webkitFullscreenElement?: Element | null })
+          .webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl && fsEl === fullscreenShellRef.current));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isPseudoFullscreen) {
+        setIsPseudoFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange as EventListener);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange as EventListener);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isPseudoFullscreen]);
 
   // 再生速度の反映
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
     }
-  }, [playbackRate]);
+  }, [playbackRate, videoRef]);
 
   // 他タブへ切り替えた際は再生と rAF 更新を停止してリソースを節約する
   useEffect(() => {
@@ -115,7 +158,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       videoRef.current?.pause();
       setIsPlaying(false);
     }
-  }, [isActive, isPlaying]);
+  }, [isActive, isPlaying, videoRef]);
 
   // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、追尾カメラと骨格を滑らかに更新する
   useEffect(() => {
@@ -129,7 +172,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, isActive]);
+  }, [isPlaying, isActive, videoRef]);
 
   /** 現在表示中の動画と一致する解析結果のみ動画オーバーレイ・追尾の対象とする。 */
   const activeVideoRun = runMatchesVideo ? currentRun : null;
@@ -140,11 +183,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     return buildSmoothedTrackingCamera(activeVideoRun.frames, trackZoom);
   }, [activeVideoRun, trackZoom]);
 
-  /** 現在時刻の追尾ビューポート（解析中・追尾 OFF・未解析時は等倍全体）。 */
+  /** 現在時刻の追尾ビューポート（解析中・書き出し中・追尾 OFF・未解析時は等倍全体）。 */
   const activeViewport = useMemo(() => {
-    if (isAnalyzing || !centerTrack || trackingCamera.length === 0) return IDENTITY_VIEWPORT;
+    if (isAnalyzing || isExporting || !centerTrack || trackingCamera.length === 0) {
+      return IDENTITY_VIEWPORT;
+    }
     return sampleTrackingViewport(trackingCamera, currentTimeSec);
-  }, [isAnalyzing, centerTrack, trackingCamera, currentTimeSec]);
+  }, [isAnalyzing, isExporting, centerTrack, trackingCamera, currentTimeSec]);
 
   /** 現在時刻に合わせて前後フレームから補間した骨格データと代表メトリクス。 */
   const interpolatedPose = useMemo(() => {
@@ -172,7 +217,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
-    if (!isAnalyzing && showSkeleton && interpolatedPose) {
+    if (!isAnalyzing && !isExporting && showSkeleton && interpolatedPose) {
       drawSkeletonOnCanvas(
         ctx,
         interpolatedPose.landmarks,
@@ -183,7 +228,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         1 / activeViewport.scale,
       );
     }
-  }, [isAnalyzing, interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale]);
+  }, [isAnalyzing, isExporting, interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale, videoRef]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -200,8 +245,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   /** 等倍表示中の動画タップで、解析対象スキーヤーの初期ロックオン位置を指定する。 */
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isAnalyzing) return;
-    // 追尾ズーム表示中は座標誤指定を避けるため等倍表示時のみロックオン変更を受け付ける
+    if (isAnalyzing || isExporting) return;
     if (centerTrack && trackingCamera.length > 0) return;
     const el = viewportRef.current;
     if (!el) return;
@@ -213,8 +257,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   };
 
   const handleRunAnalysis = async () => {
-    if (!videoUrl) return;
-    // 再解析時に再生中デコーダと競合しないよう即一時停止し、進行中ジョブがあれば中断する
+    if (!videoUrl || isExporting) return;
     abortRef.current?.abort();
     if (videoRef.current) {
       videoRef.current.pause();
@@ -240,7 +283,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         videoFileName || 'ski-run.mp4',
         settings,
         (p) => {
-          // 動画切り替えで中断された旧ジョブの進捗で画面を上書きしない
           if (!controller.signal.aborted) {
             setProgress(p);
           }
@@ -252,8 +294,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         onRunAnalyzed(run);
         if (run.summary.detectionRatePct > 0) {
           setCenterTrack(true);
+          setShowGauge(true);
         }
-        // 解析終了後はすぐ確認再生できるよう開始位置へ戻す
         seekTo(settings.startSec);
       }
     } catch (err) {
@@ -274,9 +316,104 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     abortRef.current?.abort();
   };
 
+  /** 現在の表示設定（追尾ズーム・骨格・HUD）でトリミング区間の動画を書き出してダウンロードする。 */
+  const handleDownloadVideo = async () => {
+    const v = videoRef.current;
+    if (!v || !videoUrl || isAnalyzing || isExporting) return;
+
+    setErrorMsg(null);
+    setIsExporting(true);
+    setIsPlaying(false);
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    try {
+      const exported = await exportAnnotatedVideo({
+        video: v,
+        startSec,
+        endSec: Math.max(startSec + 0.3, endSec),
+        frames: activeVideoRun?.frames ?? [],
+        trackingCamera,
+        centerTrack,
+        showSkeleton,
+        onProgress: (percent, message) => {
+          if (!controller.signal.aborted) {
+            setExportProgress({ percent, message });
+          }
+        },
+        signal: controller.signal,
+      });
+
+      if (!controller.signal.aborted) {
+        const downloadUrl = URL.createObjectURL(exported.blob);
+        const baseName = (videoFileName || 'ski-run').replace(/\.[^/.]+$/, '');
+        const link = document.createElement('a');
+        link.href = downloadUrl;
+        link.download = `${baseName}_edgetrace.${exported.extension}`;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted && (err as Error).name !== 'AbortError') {
+        setErrorMsg(
+          err instanceof Error ? err.message : '動画のダウンロード書き出しに失敗しました。',
+        );
+      }
+    } finally {
+      if (exportAbortRef.current === controller) {
+        setIsExporting(false);
+        setExportProgress(null);
+        exportAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleToggleFullscreen = async () => {
+    const shell = fullscreenShellRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!shell) return;
+
+    if (isPseudoFullscreen) {
+      setIsPseudoFullscreen(false);
+      return;
+    }
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      try {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } catch {
+        setIsFullscreen(false);
+      }
+      return;
+    }
+
+    try {
+      if (shell.requestFullscreen) {
+        await shell.requestFullscreen();
+      } else if (shell.webkitRequestFullscreen) {
+        await shell.webkitRequestFullscreen();
+      } else {
+        // iOS Safari など div.requestFullscreen 非対応端末では疑似全画面へフォールバックする
+        setIsPseudoFullscreen(true);
+      }
+    } catch {
+      setIsPseudoFullscreen(true);
+    }
+  };
+
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v || isAnalyzing) return;
+    if (!v || isAnalyzing || isExporting) return;
     if (v.paused || v.ended) {
       if (v.ended || (Number.isFinite(v.duration) && v.currentTime >= v.duration - 0.05)) {
         v.currentTime = startSec;
@@ -290,9 +427,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   };
 
-  const handleStop = () => {
+  const handleRewindToStart = () => {
     const v = videoRef.current;
-    if (!v || isAnalyzing) return;
+    if (!v || isAnalyzing || isExporting) return;
     v.pause();
     setIsPlaying(false);
     seekTo(startSec);
@@ -300,7 +437,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const stepFrame = (deltaSec: number) => {
     const v = videoRef.current;
-    if (!v) return;
+    if (!v || isAnalyzing || isExporting) return;
     v.pause();
     const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
     v.currentTime = Math.max(0, Math.min(maxSec, v.currentTime + deltaSec));
@@ -316,12 +453,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   };
 
   const rangeLength = Math.max(0, endSec - startSec);
+  const gaugeVisible = Boolean(activeVideoRun && showGauge);
+  const viewportHeightExpr = isAnyFullscreen ? '(100dvh - 88px)' : '62dvh';
+  const busy = isAnalyzing || isExporting;
 
   return (
     <>
       <div className="card">
         <div className="card-title">
-          <span>1. スキー動画を選択（端末内で完結）</span>
+          <span>1. スキー動画を選択</span>
           {videoUrl && (
             <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
               動画を変更
@@ -342,210 +482,310 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         {!videoUrl ? (
           <label className="upload-zone">
             <strong>タップしてカメラロール／ファイルから動画を選択</strong>
-            <span className="muted">
-              MP4 / MOV 対応・サーバー送信なし（すべてブラウザ内で解析します）
-            </span>
+            <span className="muted">MP4 / MOV 対応</span>
             <input
               type="file"
               accept="video/*"
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = '';
                 if (file) onSelectVideo(file);
               }}
             />
           </label>
         ) : (
           <>
-            <div className={activeVideoRun ? 'video-with-gauge' : undefined}>
-              <div className="video-stage">
-                <div
-                  ref={viewportRef}
-                  className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
-                  style={
-                    videoAspect
-                      ? {
-                          width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
-                          aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
-                        }
-                      : undefined
-                  }
-                  onClick={handleViewportClick}
-                  title={
-                    centerTrack && trackingCamera.length > 0
-                      ? undefined
-                      : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
-                  }
-                >
+            <div
+              ref={fullscreenShellRef}
+              className={`player-fullscreen-shell ${isPseudoFullscreen ? 'is-pseudo-fullscreen' : ''}`}
+            >
+              <div className={gaugeVisible ? 'video-with-gauge' : undefined}>
+                <div className="video-stage">
                   <div
-                    className="video-track-layer"
+                    ref={viewportRef}
+                    className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
                     style={
-                      activeViewport.scale > 1.001
+                      videoAspect
                         ? {
-                            transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
+                            width: `min(100%, calc(${viewportHeightExpr} * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
+                            aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
                           }
                         : undefined
                     }
+                    onClick={handleViewportClick}
+                    title={
+                      centerTrack && trackingCamera.length > 0
+                        ? undefined
+                        : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
+                    }
                   >
-                    <video
-                      key={videoUrl}
-                      ref={videoRef}
-                      src={videoUrl}
-                      playsInline
-                      muted
-                      preload="auto"
-                      onLoadedMetadata={handleLoadedMetadata}
-                      onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
-                      onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
-                      onPlay={() => setIsPlaying(true)}
-                      onPause={() => setIsPlaying(false)}
-                      onEnded={() => setIsPlaying(false)}
-                    />
-                    <canvas ref={overlayCanvasRef} />
+                    <div
+                      className="video-track-layer"
+                      style={
+                        activeViewport.scale > 1.001
+                          ? {
+                              transform: `scale(${activeViewport.scale.toFixed(4)}) translate(${(-activeViewport.cropX * 100).toFixed(3)}%, ${(-activeViewport.cropY * 100).toFixed(3)}%)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      <video
+                        key={videoUrl}
+                        ref={videoRef}
+                        src={videoUrl}
+                        playsInline
+                        muted
+                        preload="auto"
+                        onLoadedMetadata={handleLoadedMetadata}
+                        onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                        onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                        onPlay={() => setIsPlaying(true)}
+                        onPause={() => setIsPlaying(false)}
+                        onEnded={() => setIsPlaying(false)}
+                      />
+                      <canvas ref={overlayCanvasRef} />
+                    </div>
+
+                    {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
+                      <div
+                        className="target-reticle"
+                        style={{
+                          left: `${targetPoint.x * 100}%`,
+                          top: `${targetPoint.y * 100}%`,
+                        }}
+                      />
+                    )}
                   </div>
 
-                  {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
-                    <div
-                      className="target-reticle"
-                      style={{
-                        left: `${targetPoint.x * 100}%`,
-                        top: `${targetPoint.y * 100}%`,
-                      }}
-                    />
+                  {!busy && (activeFrame?.detected || activeViewport.scale > 1.02) && (
+                    <div className="hud-overlay">
+                      {activeViewport.scale > 1.02 && (
+                        <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
+                      )}
+                      {activeFrame?.detected && (
+                        <>
+                          <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
+                          <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
+                          <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
 
-                {(activeFrame?.detected || activeViewport.scale > 1.02) && (
-                  <div className="hud-overlay">
-                    {activeViewport.scale > 1.02 && (
-                      <span className="hud-pill">追尾 {activeViewport.scale.toFixed(1)}x</span>
-                    )}
-                    {activeFrame?.detected && (
-                      <>
-                        <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
-                        <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                        <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
-                      </>
-                    )}
-                  </div>
+                {gaugeVisible && activeVideoRun && (
+                  <VerticalInclinationGauge
+                    frames={activeVideoRun.frames}
+                    turns={activeVideoRun.turns}
+                    currentTimeSec={currentTimeSec}
+                    currentInclinationDeg={
+                      activeFrame?.detected ? activeFrame.bodyInclinationDeg : null
+                    }
+                    onSeek={seekTo}
+                    onClose={() => setShowGauge(false)}
+                  />
                 )}
               </div>
 
-              {activeVideoRun && (
-                <VerticalInclinationGauge
-                  frames={activeVideoRun.frames}
-                  turns={activeVideoRun.turns}
-                  currentTimeSec={currentTimeSec}
-                  currentInclinationDeg={activeFrame?.detected ? activeFrame.bodyInclinationDeg : null}
-                  onSeek={seekTo}
-                />
-              )}
-            </div>
-
-            <div className="playback-bar">
-              <div className="playback-transport">
-                <button
-                  type="button"
-                  className="btn btn-icon"
-                  disabled={isAnalyzing}
-                  onClick={() => stepFrame(-FRAME_STEP_SEC)}
-                  aria-label="1コマ戻る"
-                  title="1コマ戻る"
-                >
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <rect x="5" y="5" width="2.5" height="14" rx="1" />
-                    <path d="M18.5 5.6L9.5 12l9 6.4V5.6z" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-icon ${isPlaying ? 'btn-primary' : ''}`}
-                  disabled={isAnalyzing}
-                  onClick={togglePlay}
-                  aria-label={isPlaying ? '一時停止' : '再生'}
-                  title={isPlaying ? '一時停止' : '再生'}
-                >
-                  {isPlaying ? (
+              <div className="playback-bar">
+                <div className="playback-transport">
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={busy}
+                    onClick={handleRewindToStart}
+                    aria-label="最初に戻る"
+                    title="最初に戻る"
+                  >
                     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <rect x="6" y="5" width="4" height="14" rx="1" />
-                      <rect x="14" y="5" width="4" height="14" rx="1" />
+                      <rect x="4.5" y="5" width="2.4" height="14" rx="1" />
+                      <path d="M13.5 5.8L7.2 12l6.3 6.2V5.8z" />
+                      <path d="M19.8 5.8L13.5 12l6.3 6.2V5.8z" />
                     </svg>
-                  ) : (
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={busy}
+                    onClick={() => stepFrame(-FRAME_STEP_SEC)}
+                    aria-label="1コマ戻る"
+                    title="1コマ戻る"
+                  >
                     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
+                      <rect x="5" y="5" width="2.5" height="14" rx="1" />
+                      <path d="M18.5 5.6L9.5 12l9 6.4V5.6z" />
                     </svg>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-icon"
-                  disabled={isAnalyzing}
-                  onClick={handleStop}
-                  aria-label="停止（開始位置へ戻る）"
-                  title="停止（開始位置へ戻る）"
-                >
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <rect x="6" y="6" width="12" height="12" rx="1.8" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-icon"
-                  disabled={isAnalyzing}
-                  onClick={() => stepFrame(FRAME_STEP_SEC)}
-                  aria-label="1コマ進む"
-                  title="1コマ進む"
-                >
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M5.5 5.6v12.8l9-6.4-9-6.4z" />
-                    <rect x="16.5" y="5" width="2.5" height="14" rx="1" />
-                  </svg>
-                </button>
-              </div>
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-icon ${isPlaying ? 'btn-primary' : ''}`}
+                    disabled={busy}
+                    onClick={togglePlay}
+                    aria-label={isPlaying ? '一時停止' : '再生'}
+                    title={isPlaying ? '一時停止' : '再生'}
+                  >
+                    {isPlaying ? (
+                      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <rect x="6" y="5" width="4" height="14" rx="1" />
+                        <rect x="14" y="5" width="4" height="14" rx="1" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
+                      </svg>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={busy}
+                    onClick={() => stepFrame(FRAME_STEP_SEC)}
+                    aria-label="1コマ進む"
+                    title="1コマ進む"
+                  >
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M5.5 5.6v12.8l9-6.4-9-6.4z" />
+                      <rect x="16.5" y="5" width="2.5" height="14" rx="1" />
+                    </svg>
+                  </button>
+                </div>
 
-              <div className="row">
-                {trackingCamera.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      className={`btn btn-chip ${centerTrack ? 'active' : ''}`}
-                      onClick={() => setCenterTrack((prev) => !prev)}
-                    >
-                      {centerTrack ? '中央追尾 ON' : '全体表示'}
-                    </button>
-                    {centerTrack && (
+                <div className="row">
+                  {trackingCamera.length > 0 && (
+                    <>
                       <button
                         type="button"
-                        className={`btn btn-chip ${trackZoom > 1.1 ? 'active' : ''}`}
-                        onClick={() => setTrackZoom((z) => (z === 1.0 ? 1.35 : 1.0))}
+                        className={`btn btn-chip ${centerTrack ? 'active' : ''}`}
+                        onClick={() => setCenterTrack((prev) => !prev)}
                       >
-                        {trackZoom > 1.1 ? '拡大ズーム' : '標準ズーム'}
+                        {centerTrack ? '中央追尾 ON' : '全体表示'}
                       </button>
-                    )}
-                  </>
-                )}
-                <label className="row muted" style={{ cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={showSkeleton}
-                    onChange={(e) => setShowSkeleton(e.target.checked)}
-                  />
-                  骨格表示
-                </label>
-              </div>
+                      {centerTrack && (
+                        <button
+                          type="button"
+                          className={`btn btn-chip ${trackZoom > 1.1 ? 'active' : ''}`}
+                          onClick={() => setTrackZoom((z) => (z === 1.0 ? 1.35 : 1.0))}
+                        >
+                          {trackZoom > 1.1 ? '拡大ズーム' : '標準ズーム'}
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {activeVideoRun && (
+                    <button
+                      type="button"
+                      className={`btn btn-chip ${showGauge ? 'active' : ''}`}
+                      onClick={() => setShowGauge((prev) => !prev)}
+                    >
+                      内傾角ゲージ
+                    </button>
+                  )}
+                  <label className="row muted" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={showSkeleton}
+                      onChange={(e) => setShowSkeleton(e.target.checked)}
+                    />
+                    骨格表示
+                  </label>
+                </div>
 
-              <div className="playback-speed-group" aria-label="再生速度">
-                {[0.25, 0.5, 1.0].map((rate) => (
+                <div className="playback-speed-group" aria-label="再生速度と出力">
+                  {[0.25, 0.5, 1.0].map((rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
+                      onClick={() => setPlaybackRate(rate)}
+                    >
+                      {rate}x
+                    </button>
+                  ))}
                   <button
-                    key={rate}
                     type="button"
-                    className={`btn btn-chip ${playbackRate === rate ? 'active' : ''}`}
-                    onClick={() => setPlaybackRate(rate)}
+                    className="btn btn-icon"
+                    disabled={busy}
+                    onClick={handleDownloadVideo}
+                    aria-label="動画をダウンロード"
+                    title="動画をダウンロード（現在の表示・骨格を書き出し）"
                   >
-                    {rate}x
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 4v11" />
+                      <path d="M7.5 11.5L12 16l4.5-4.5" />
+                      <path d="M5 20h14" />
+                    </svg>
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    className={`btn btn-icon ${isAnyFullscreen ? 'btn-primary' : ''}`}
+                    onClick={() => void handleToggleFullscreen()}
+                    aria-label={isAnyFullscreen ? '全画面を終了' : '全画面表示'}
+                    title={isAnyFullscreen ? '全画面を終了' : '全画面表示'}
+                  >
+                    {isAnyFullscreen ? (
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+                        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+                        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+                        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+                      </svg>
+                    ) : (
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+                        <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+                        <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+                        <path d="M21 16v3a2 2 0 0 1-2 2h-3" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
+
+            {isExporting && exportProgress && (
+              <div style={{ marginTop: 10 }}>
+                <div className="row-between muted" style={{ marginBottom: 4 }}>
+                  <span>{exportProgress.message}</span>
+                  <div className="row">
+                    <span>{exportProgress.percent}%</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      onClick={() => exportAbortRef.current?.abort()}
+                    >
+                      中止
+                    </button>
+                  </div>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${exportProgress.percent}%` }} />
+                </div>
+              </div>
+            )}
 
             {!(centerTrack && trackingCamera.length > 0) && (
               <div className="row-between muted" style={{ marginTop: 6 }}>
@@ -567,47 +807,32 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
             )}
 
             {durationSec > 0 && (
-              <div style={{ marginTop: 12 }}>
-                <div className="range-row">
-                  <span>開始位置</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.max(0.5, durationSec - 0.5)}
-                    step={0.1}
-                    value={startSec}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      setStartSec(val);
-                      if (val >= endSec - 0.5) setEndSec(Math.min(durationSec, val + 1));
-                      seekTo(val);
-                    }}
-                  />
-                  <span>{startSec.toFixed(1)}s</span>
-                </div>
-                <div className="range-row">
-                  <span>終了位置</span>
-                  <input
-                    type="range"
-                    min={Math.min(durationSec, startSec + 0.5)}
-                    max={durationSec}
-                    step={0.1}
-                    value={endSec}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      setEndSec(val);
-                      seekTo(val);
-                    }}
-                  />
-                  <span>{endSec.toFixed(1)}s</span>
-                </div>
+              <div className="trim-block">
+                <TrimRangeBar
+                  durationSec={durationSec}
+                  startSec={startSec}
+                  endSec={endSec}
+                  currentTimeSec={currentTimeSec}
+                  onChangeStart={(val) => {
+                    setStartSec(val);
+                    seekTo(val);
+                  }}
+                  onChangeEnd={(val) => {
+                    setEndSec(val);
+                    seekTo(val);
+                  }}
+                />
 
                 <div className="row" style={{ marginTop: 6 }}>
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={busy}
                     onClick={() => {
-                      const nextStart = Math.max(0, Math.min(currentTimeSec, Math.max(0, durationSec - 0.5)));
+                      const nextStart = Math.max(
+                        0,
+                        Math.min(currentTimeSec, Math.max(0, durationSec - 0.5)),
+                      );
                       setStartSec(nextStart);
                       if (endSec < nextStart + 0.5) {
                         setEndSec(Math.min(durationSec, nextStart + 0.5));
@@ -619,6 +844,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={busy}
                     onClick={() => {
                       const nextEnd = Math.min(durationSec, Math.max(0.5, currentTimeSec));
                       setEndSec(nextEnd);
@@ -629,7 +855,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   >
                     現在位置を終了点に
                   </button>
-                  <span className="muted">解析長: {rangeLength.toFixed(1)}秒</span>
+                  <span className="muted">長さ: {rangeLength.toFixed(1)}秒</span>
                 </div>
 
                 {rangeLength > RECOMMENDED_MAX_RANGE_SEC && (
@@ -673,7 +899,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={isAnalyzing}
+                    disabled={busy}
                     onClick={handleRunAnalysis}
                   >
                     {isAnalyzing ? '解析中…' : 'AIフォーム解析を実行'}
@@ -723,12 +949,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
             </div>
             <div className="metrics-grid">
               <div className="metric-box">
-                <div className="metric-label">総合スコア</div>
+                <div className="metric-label">ターン数</div>
                 <div className="metric-value" style={{ color: 'var(--accent)' }}>
-                  {currentRun.summary.overallScore}
-                  <span style={{ fontSize: '0.8rem', fontWeight: 400 }}> / 100</span>
+                  {currentRun.summary.turnCount}
+                  <span style={{ fontSize: '0.82rem', fontWeight: 400 }}> 回</span>
                 </div>
-                <div className="metric-sub">検出ターン {currentRun.summary.turnCount} 回</div>
+                <div className="metric-sub">
+                  左 {currentRun.summary.leftTurnCount} 回 / 右 {currentRun.summary.rightTurnCount}{' '}
+                  回
+                </div>
               </div>
               <div className="metric-box">
                 <div className="metric-label">左右対称性</div>
@@ -743,14 +972,15 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               <div className="metric-box">
                 <div className="metric-label">平均外向傾</div>
                 <div className="metric-value">{currentRun.summary.avgAngulationDeg}°</div>
-                <div className="metric-sub">理想目安: 10〜25°</div>
+                <div className="metric-sub">
+                  平均 {currentRun.summary.avgTurnDurationSec}s / ターン
+                </div>
               </div>
               <div className="metric-box">
                 <div className="metric-label">膝屈曲 / 肩傾き</div>
                 <div className="metric-value">{currentRun.summary.avgKneeFlexionDeg}°</div>
                 <div className="metric-sub">
-                  肩傾き {currentRun.summary.avgShoulderTiltDeg}°・平均{' '}
-                  {currentRun.summary.avgTurnDurationSec}s/ターン
+                  肩傾き {currentRun.summary.avgShoulderTiltDeg}°
                 </div>
               </div>
             </div>
@@ -780,6 +1010,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
+                        disabled={!runMatchesVideo}
                         onClick={() => seekTo(turn.peakSec)}
                       >
                         ピークを見る
@@ -787,6 +1018,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
+                        disabled={!runMatchesVideo}
                         onClick={() => onJumpToMotionPhoto(turn.startSec, turn.endSec)}
                       >
                         分解写真
@@ -797,24 +1029,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               </div>
             </div>
           )}
-
-          <div className="card">
-            <div className="card-title">
-              <span>4. 優先改善ポイント & 雪上ドリル</span>
-            </div>
-            <div className="coaching-list">
-              {currentRun.coaching.map((item, idx) => (
-                <div key={`${item.category}-${idx}`} className={`coaching-item ${item.severity}`}>
-                  <div className="coaching-cat">{item.category}</div>
-                  <div className="coaching-title">{item.title}</div>
-                  <div className="muted">{item.observation}</div>
-                  <div className="coaching-drill">
-                    <strong>推奨ドリル:</strong> {item.drill}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
         </>
       )}
     </>
@@ -822,11 +1036,72 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 };
 
 /**
- * 動画の横に並べて表示する縦型の内傾角ゲージ／タイムライン。
- *
- * 縦軸を時間（上=開始、下=終了）、横軸を内傾角（左=左傾き、中央=0°、右=右傾き）に取ることで、
- * ゲレンデを滑り降りる S 字シュプールと同じ直感的な向きでフォーム変化を確認できる。
- * 縦方向の任意位置をクリック／タップするとその時刻へシークする。
+ * 1本のバー上で開始・終了位置を操作できるデュアルサム「トリミング」スライダー。
+ */
+const TrimRangeBar: React.FC<{
+  durationSec: number;
+  startSec: number;
+  endSec: number;
+  currentTimeSec: number;
+  onChangeStart: (sec: number) => void;
+  onChangeEnd: (sec: number) => void;
+}> = ({ durationSec, startSec, endSec, currentTimeSec, onChangeStart, onChangeEnd }) => {
+  const safeDur = Math.max(0.5, durationSec);
+  const startPct = Math.max(0, Math.min(100, (startSec / safeDur) * 100));
+  const endPct = Math.max(startPct, Math.min(100, (endSec / safeDur) * 100));
+  const playheadPct = Math.max(0, Math.min(100, (currentTimeSec / safeDur) * 100));
+
+  return (
+    <>
+      <div className="trim-header">
+        <strong>トリミング</strong>
+        <span className="muted" style={{ fontVariantNumeric: 'tabular-nums' }}>
+          {startSec.toFixed(1)}s – {endSec.toFixed(1)}s
+        </span>
+      </div>
+      <div className="trim-slider">
+        <div className="trim-track">
+          <div
+            className="trim-fill"
+            style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }}
+          />
+          <div className="trim-playhead" style={{ left: `${playheadPct}%` }} />
+        </div>
+        <input
+          type="range"
+          className="trim-range-input start"
+          aria-label="トリミング開始位置"
+          min={0}
+          max={safeDur}
+          step={0.1}
+          value={startSec}
+          style={{ zIndex: startSec > safeDur * 0.85 ? 4 : 3 }}
+          onChange={(e) => {
+            const next = Math.min(Number(e.target.value), Math.max(0, endSec - 0.5));
+            onChangeStart(Math.max(0, Math.round(next * 10) / 10));
+          }}
+        />
+        <input
+          type="range"
+          className="trim-range-input end"
+          aria-label="トリミング終了位置"
+          min={0}
+          max={safeDur}
+          step={0.1}
+          value={endSec}
+          style={{ zIndex: 3 }}
+          onChange={(e) => {
+            const next = Math.max(Number(e.target.value), Math.min(safeDur, startSec + 0.5));
+            onChangeEnd(Math.min(safeDur, Math.round(next * 10) / 10));
+          }}
+        />
+      </div>
+    </>
+  );
+};
+
+/**
+ * 動画の横に並べて表示する縦型の内傾角ゲージ／タイムライン（閉じるボタン付き）。
  */
 const VerticalInclinationGauge: React.FC<{
   frames: FrameMetrics[];
@@ -834,12 +1109,22 @@ const VerticalInclinationGauge: React.FC<{
   currentTimeSec: number;
   currentInclinationDeg: number | null;
   onSeek: (sec: number) => void;
-}> = ({ frames, turns, currentTimeSec, currentInclinationDeg, onSeek }) => {
+  onClose: () => void;
+}> = ({ frames, turns, currentTimeSec, currentInclinationDeg, onSeek, onClose }) => {
   if (frames.length < 2) {
     return (
       <div className="vertical-gauge-panel">
         <div className="vertical-gauge-header">
           <div className="vertical-gauge-title">内傾角</div>
+          <button
+            type="button"
+            className="vertical-gauge-close"
+            onClick={onClose}
+            aria-label="内傾角ゲージを閉じる"
+            title="閉じる"
+          >
+            ×
+          </button>
           <div className="muted">--</div>
         </div>
       </div>
@@ -858,9 +1143,7 @@ const VerticalInclinationGauge: React.FC<{
     ...detectedFrames.map((f) => Math.abs(f.bodyInclinationDeg)),
   );
 
-  // 横軸: 中央が 0°、左が負（左傾き）、右が正（右傾き）
   const toX = (deg: number) => width / 2 + (deg / maxAbsDeg) * (width / 2 - padX);
-  // 縦軸: 上が開始時刻、下が終了時刻
   const toY = (t: number) => padY + ((t - minT) / (maxT - minT)) * (height - padY * 2);
 
   const pathD = detectedFrames
@@ -902,6 +1185,15 @@ const VerticalInclinationGauge: React.FC<{
     <div className="vertical-gauge-panel">
       <div className="vertical-gauge-header">
         <div className="vertical-gauge-title">内傾角ゲージ</div>
+        <button
+          type="button"
+          className="vertical-gauge-close"
+          onClick={onClose}
+          aria-label="内傾角ゲージを閉じる"
+          title="閉じる"
+        >
+          ×
+        </button>
         <div className={`vertical-gauge-value ${dirClass}`}>{valueLabel}</div>
       </div>
 
@@ -935,7 +1227,6 @@ const VerticalInclinationGauge: React.FC<{
             />
           ))}
 
-          {/* 補助目盛（±25°） */}
           {[-25, 25].map((deg) => (
             <line
               key={deg}
@@ -948,7 +1239,6 @@ const VerticalInclinationGauge: React.FC<{
             />
           ))}
 
-          {/* 中央 0° 基準線 */}
           <line
             x1={width / 2}
             y1={padY}
@@ -958,10 +1248,8 @@ const VerticalInclinationGauge: React.FC<{
             strokeDasharray="4 4"
           />
 
-          {/* 内傾角の縦波形（上から下へ滑走軌跡） */}
           <path d={pathD} fill="none" stroke="#38bdf8" strokeWidth={2.5} strokeLinejoin="round" />
 
-          {/* 現在再生位置の横カーソルとマーカー */}
           <line
             x1={padX}
             y1={cursorY}
@@ -971,7 +1259,14 @@ const VerticalInclinationGauge: React.FC<{
             strokeWidth={2}
           />
           {currentInclinationDeg !== null && (
-            <circle cx={cursorX} cy={cursorY} r={4.5} fill="#fbbf24" stroke="#0b1220" strokeWidth={1.5} />
+            <circle
+              cx={cursorX}
+              cy={cursorY}
+              r={4.5}
+              fill="#fbbf24"
+              stroke="#0b1220"
+              strokeWidth={1.5}
+            />
           )}
         </svg>
       </div>

@@ -156,6 +156,20 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               type="button"
               className="btn btn-icon"
               disabled={!urlA && !urlB}
+              onClick={jumpToSyncStart}
+              aria-label="最初（同期点）に戻る"
+              title="最初（同期点）に戻る"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="4.5" y="5" width="2.4" height="14" rx="1" />
+                <path d="M13.5 5.8L7.2 12l6.3 6.2V5.8z" />
+                <path d="M19.8 5.8L13.5 12l6.3 6.2V5.8z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon"
+              disabled={!urlA && !urlB}
               onClick={() => stepBoth(-FRAME_STEP_SEC)}
               aria-label="1コマ戻る"
               title="1コマ戻る"
@@ -183,18 +197,6 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
                   <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
                 </svg>
               )}
-            </button>
-            <button
-              type="button"
-              className="btn btn-icon"
-              disabled={!urlA && !urlB}
-              onClick={jumpToSyncStart}
-              aria-label="停止（同期点へ戻す）"
-              title="停止（同期点へ戻す）"
-            >
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <rect x="6" y="6" width="12" height="12" rx="1.8" />
-              </svg>
             </button>
             <button
               type="button"

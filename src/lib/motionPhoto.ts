@@ -1,25 +1,18 @@
 /**
  * Motion Photo（1ターン多重露光合成画像）生成モジュール。
  *
- * 動画の指定区間から等間隔にフレームを抽出し、DEIMv2-N + RTMPose でスキーヤーの枠と骨格を推定したうえで、
- * 人物を切り抜いて1枚の背景へ合成する。
+ * 動画の指定区間から等間隔にフレームを抽出し、DEIMv2-N + RTMPose-M Body7 で
+ * スキーヤーの枠と骨格を推定したうえで1枚の背景へ合成する。
  *
- * 切り抜き方式の優先順位:
- *   1. MediaPipe Pose Landmarker のセグメンテーションマスク（利用可能かつ人物領域と一致する場合）
- *   2. DEIMv2 検出枠ベースのソフトフェザー楕円切り抜き（MediaPipe の読み込みタイムアウト時や、
- *      遠景・全身黒ウェアで MediaPipe が人物を検出できなかった際の確実なフォールバック）
- *
- * レイアウトモード:
- *   - fixed: 固定カメラ撮影向け。最初のフレームを背景にして元座標のまま重ねる。
- *   - panSpread: 追尾（パン）撮影向け。各コマのスキーヤー切り抜きを横方向へ等間隔配置し、
- *     カメラ移動で人物が1か所に重なりすぎるのを防ぐ。
+ * ハング防止設計:
+ *   - 画面上で既にデコード済みの `<video>` 要素を再利用し、同一 Blob URL への多重デコーダ生成を避ける。
+ *   - MediaPipe WebGL セグメンテーションには依存せず、DEIMv2 検出枠ベースのソフトフェザー楕円切り抜き
+ *     （固定カメラ時は背景差分マスクも併用）を純粋 Canvas で実行することで停止・タイムアウトを根本解消する。
  */
 
-import type { PoseLandmarker } from '@mediapipe/tasks-vision';
 import type { LandmarkPoint, MotionPhotoOptions } from '../types';
 import {
   detectSkierPoseOnCanvas,
-  getPoseLandmarker,
   loadAnalysisVideoElement,
   seekVideoTo,
 } from './poseEngine';
@@ -28,9 +21,6 @@ import type { DetectedBox } from './topDownPose';
 
 /** Motion Photo の最大長辺ピクセル数（スマホの Canvas メモリ上限を考慮）。 */
 const MOTION_PHOTO_MAX_DIM = 1280;
-
-/** MediaPipe 切り抜きモデルの読み込み上限時間（ms）。超過時は DEIMv2 枠切り抜きで続行する。 */
-const MEDIAPIPE_LOAD_TIMEOUT_MS = 10000;
 
 /** 骨格オーバーレイ描画で結ぶ関節ペア（体幹・四肢に加えて RTMPose Body7-Halpe26 の足先も含む）。 */
 export const SKELETON_EDGES: ReadonlyArray<readonly [number, number]> = [
@@ -67,45 +57,50 @@ export interface MotionPhotoResult {
 }
 
 /**
- * 補助用の MediaPipe PoseLandmarker をタイムアウト付きで取得する。
- * ネットワーク遮断や WebGL 非対応端末で永久待機しないよう、失敗時は null を返す。
- */
-async function tryGetSegmentationLandmarker(): Promise<PoseLandmarker | null> {
-  let timerId: number | undefined;
-  try {
-    const timeout = new Promise<null>((resolve) => {
-      timerId = window.setTimeout(() => resolve(null), MEDIAPIPE_LOAD_TIMEOUT_MS);
-    });
-    return await Promise.race([getPoseLandmarker('lite', true), timeout]);
-  } catch {
-    return null;
-  } finally {
-    if (timerId !== undefined) {
-      window.clearTimeout(timerId);
-    }
-  }
-}
-
-/**
  * 動画とオプションから多重露光風の Motion Photo を生成する。
  *
  * @param videoUrl ローカル動画の Blob URL
  * @param options 抽出区間・コマ数・レイアウト・軌跡表示オプション
  * @param onProgress 進捗通知コールバック（0〜100）
  * @param signal ユーザーによる中断用 AbortSignal
+ * @param existingVideo すでにデコード済みの `<video>` 要素（多重デコーダ衝突回避のため再利用する）
  */
 export async function generateMotionPhoto(
   videoUrl: string,
   options: MotionPhotoOptions,
   onProgress?: (percent: number, message: string) => void,
   signal?: AbortSignal,
+  existingVideo?: HTMLVideoElement | null,
 ): Promise<MotionPhotoResult> {
-  onProgress?.(5, '動画フレームを読み込み中…');
-  const { video, dispose: disposeVideo } = await loadAnalysisVideoElement(videoUrl, signal);
+  onProgress?.(5, '動画フレームを準備中…');
+
+  const canReuseExisting = Boolean(
+    existingVideo && existingVideo.readyState >= 2 && existingVideo.videoWidth > 0,
+  );
+  let video: HTMLVideoElement;
+  let disposeVideo: () => void;
+
+  if (canReuseExisting && existingVideo) {
+    const savedTime = existingVideo.currentTime;
+    existingVideo.pause();
+    video = existingVideo;
+    disposeVideo = () => {
+      try {
+        video.pause();
+        if (Number.isFinite(savedTime)) {
+          video.currentTime = savedTime;
+        }
+      } catch {
+        // 復帰失敗時は無視
+      }
+    };
+  } else {
+    const loaded = await loadAnalysisVideoElement(videoUrl, signal);
+    video = loaded.video;
+    disposeVideo = loaded.dispose;
+  }
 
   try {
-    onProgress?.(10, '人物切り抜きモデルを準備中…');
-    const landmarker = await tryGetSegmentationLandmarker();
     if (signal?.aborted) {
       throw new DOMException('分解写真の生成がキャンセルされました。', 'AbortError');
     }
@@ -149,6 +144,7 @@ export async function generateMotionPhoto(
     const hipTrail: Array<{ x: number; y: number }> = [];
     const skeletonSnapshots: Array<{ landmarks: LandmarkPoint[]; offsetX: number }> = [];
     let prevBox: DetectedBox | null = null;
+    let bgPixels: Uint8ClampedArray | null = null;
 
     for (let i = 0; i < timestamps.length; i += 1) {
       if (signal?.aborted) {
@@ -156,8 +152,8 @@ export async function generateMotionPhoto(
       }
 
       onProgress?.(
-        14 + Math.round((i / timestamps.length) * 80),
-        `コマ抽出・切り抜き中 (${i + 1} / ${timestamps.length})`,
+        10 + Math.round((i / timestamps.length) * 84),
+        `コマ抽出・検出中 (${i + 1} / ${timestamps.length})`,
       );
 
       const t = timestamps[i];
@@ -167,7 +163,9 @@ export async function generateMotionPhoto(
       // 1コマ目を背景プレートとして描画する
       if (i === 0) {
         outCtx.drawImage(frameCanvas, 0, 0);
-        if (options.layoutMode === 'panSpread') {
+        if (options.layoutMode === 'fixed') {
+          bgPixels = frameCtx.getImageData(0, 0, width, height).data;
+        } else {
           // 追尾撮影の横展開モードでは背景を少し暗くして各コマの人物を見やすくする
           outCtx.fillStyle = 'rgba(11, 18, 32, 0.25)';
           outCtx.fillRect(0, 0, width, height);
@@ -179,31 +177,7 @@ export async function generateMotionPhoto(
       if (topDown.box) {
         prevBox = topDown.box;
       }
-
-      // 人物切り抜きマスクのみ MediaPipe を補助利用（失敗時は枠切り抜きへフォールバック）
-      let mpLandmarks: LandmarkPoint[] | null = null;
-      let maskFloat: Float32Array | null = null;
-      let maskW = 0;
-      let maskH = 0;
-      if (landmarker) {
-        try {
-          const result = landmarker.detect(frameCanvas);
-          if (result.landmarks && result.landmarks.length > 0) {
-            mpLandmarks = result.landmarks[0];
-          }
-          if (result.segmentationMasks && result.segmentationMasks.length > 0) {
-            const mask = result.segmentationMasks[0];
-            maskFloat = new Float32Array(mask.getAsFloat32Array());
-            maskW = mask.width;
-            maskH = mask.height;
-            mask.close();
-          }
-        } catch {
-          maskFloat = null;
-        }
-      }
-
-      const landmarks: LandmarkPoint[] | null = topDown.landmarks ?? mpLandmarks;
+      const landmarks = topDown.landmarks;
 
       // 追尾撮影モードでは腰（未検出時は検出枠中心）の X 座標を画面左→右へ均等配置する
       let offsetX = 0;
@@ -236,30 +210,30 @@ export async function generateMotionPhoto(
       }
 
       // 古いコマほどやや透過させ、最新コマをくっきり見せることで動きの方向が直感的にわかる
-      const alpha = 0.62 + (0.38 * i) / Math.max(1, count - 1);
+      const alpha = 0.65 + (0.35 * i) / Math.max(1, count - 1);
 
-      if (maskFloat && maskW > 0 && maskH > 0) {
-        applySegmentationCutout(frameCtx, cutoutCtx, width, height, maskFloat, maskW, maskH);
-        outCtx.save();
-        outCtx.globalAlpha = alpha;
-        outCtx.drawImage(cutoutCanvas, offsetX, 0);
-        outCtx.restore();
-      } else if (topDown.box) {
-        // MediaPipe がスキーヤーを切り抜けなかった場合は DEIMv2 検出枠のソフトフェザー楕円で切り抜く
-        applyFeatheredBoxCutout(frameCanvas, cutoutCtx, width, height, topDown.box);
-        outCtx.save();
-        outCtx.globalAlpha = alpha;
-        outCtx.drawImage(cutoutCanvas, offsetX, 0);
-        outCtx.restore();
+      if (topDown.box) {
+        if (options.layoutMode === 'fixed' && i > 0 && bgPixels) {
+          applyDiffFeatheredCutout(frameCtx, cutoutCtx, width, height, topDown.box, bgPixels);
+        } else if (options.layoutMode === 'panSpread' || i > 0) {
+          applyFeatheredBoxCutout(frameCanvas, cutoutCtx, width, height, topDown.box);
+        }
+
+        if (options.layoutMode === 'panSpread' || i > 0) {
+          outCtx.save();
+          outCtx.globalAlpha = alpha;
+          outCtx.drawImage(cutoutCanvas, offsetX, 0);
+          outCtx.restore();
+        }
       } else if (i > 0) {
         outCtx.save();
-        outCtx.globalAlpha = 0.28;
+        outCtx.globalAlpha = 0.25;
         outCtx.drawImage(frameCanvas, offsetX, 0);
         outCtx.restore();
       }
 
       onProgress?.(
-        15 + Math.round(((i + 1) / timestamps.length) * 80),
+        14 + Math.round(((i + 1) / timestamps.length) * 82),
         `コマ合成完了 (${i + 1} / ${timestamps.length})`,
       );
       await new Promise<void>((r) => window.setTimeout(r, 0));
@@ -309,8 +283,75 @@ export async function generateMotionPhoto(
 }
 
 /**
- * DEIMv2 検出枠の周囲をソフトフェザー付き楕円で切り抜くフォールバック処理。
- * MediaPipe セグメンテーションが使えない端末や遠景スキーヤーでも人物コマを合成できる。
+ * 固定カメラ向け: DEIMv2 検出枠内を背景（1コマ目）との色差＋楕円フェザーで切り抜く。
+ * 雪面背景と重なる部分を透過させ、スキーヤー本体だけをくっきり抽出する。
+ */
+function applyDiffFeatheredCutout(
+  srcCtx: CanvasRenderingContext2D,
+  dstCtx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  box: DetectedBox,
+  bgPixels: Uint8ClampedArray,
+): void {
+  dstCtx.clearRect(0, 0, width, height);
+  const cx = (box.x1 + box.x2) * 0.5;
+  const cy = (box.y1 + box.y2) * 0.5;
+  const rx = Math.max(16, (box.x2 - box.x1) * 0.68);
+  const ry = Math.max(16, (box.y2 - box.y1) * 0.66);
+
+  const xStart = Math.max(0, Math.floor(cx - rx));
+  const yStart = Math.max(0, Math.floor(cy - ry));
+  const xEnd = Math.min(width, Math.ceil(cx + rx));
+  const yEnd = Math.min(height, Math.ceil(cy + ry));
+  const rw = xEnd - xStart;
+  const rh = yEnd - yStart;
+  if (rw <= 0 || rh <= 0) return;
+
+  const srcData = srcCtx.getImageData(xStart, yStart, rw, rh).data;
+  const dstImg = dstCtx.createImageData(rw, rh);
+  const dst = dstImg.data;
+
+  for (let ly = 0; ly < rh; ly += 1) {
+    const gy = yStart + ly;
+    const ny = (gy - cy) / ry;
+    const ny2 = ny * ny;
+    for (let lx = 0; lx < rw; lx += 1) {
+      const gx = xStart + lx;
+      const nx = (gx - cx) / rx;
+      const dist = Math.sqrt(nx * nx + ny2);
+      if (dist >= 1.0) continue;
+
+      const localIdx = (ly * rw + lx) * 4;
+      const bgIdx = (gy * width + gx) * 4;
+
+      // 楕円境界のソフトフェザー（中心 0.68 以内は 1.0、外周に向けて滑らかに減衰）
+      const radialAlpha = dist <= 0.68 ? 1 : (1 - dist) / 0.32;
+
+      // 背景との RGB 差分で雪面を透過（枠中心部は人物が重なっても消えないよう下限 0.7 を保つ）
+      const diff =
+        (Math.abs(srcData[localIdx] - bgPixels[bgIdx]) +
+          Math.abs(srcData[localIdx + 1] - bgPixels[bgIdx + 1]) +
+          Math.abs(srcData[localIdx + 2] - bgPixels[bgIdx + 2])) /
+        3;
+      const diffAlpha = diff <= 14 ? 0 : diff >= 34 ? 1 : (diff - 14) / 20;
+      const coreKeep = dist <= 0.42 ? 0.72 : 0;
+      const alpha = Math.round(radialAlpha * Math.max(diffAlpha, coreKeep) * 255);
+
+      if (alpha > 0) {
+        dst[localIdx] = srcData[localIdx];
+        dst[localIdx + 1] = srcData[localIdx + 1];
+        dst[localIdx + 2] = srcData[localIdx + 2];
+        dst[localIdx + 3] = alpha;
+      }
+    }
+  }
+
+  dstCtx.putImageData(dstImg, xStart, yStart);
+}
+
+/**
+ * 追尾カメラ展開向け: DEIMv2 検出枠の周囲をソフトフェザー付き楕円で切り抜く。
  */
 function applyFeatheredBoxCutout(
   frameCanvas: HTMLCanvasElement,
@@ -338,46 +379,6 @@ function applyFeatheredBoxCutout(
   dstCtx.arc(0, 0, 1.0, 0, Math.PI * 2);
   dstCtx.fill();
   dstCtx.restore();
-}
-
-/**
- * セグメンテーション確率マスク（0〜1）をアルファチャンネルへ適用し、人物だけの画像を生成する。
- */
-function applySegmentationCutout(
-  srcCtx: CanvasRenderingContext2D,
-  dstCtx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  maskData: Float32Array,
-  maskW: number,
-  maskH: number,
-): void {
-  const srcImg = srcCtx.getImageData(0, 0, width, height);
-  const dstImg = dstCtx.createImageData(width, height);
-  const src = srcImg.data;
-  const dst = dstImg.data;
-
-  for (let y = 0; y < height; y += 1) {
-    const my = Math.min(maskH - 1, Math.floor((y * maskH) / height));
-    for (let x = 0; x < width; x += 1) {
-      const mx = Math.min(maskW - 1, Math.floor((x * maskW) / width));
-      const prob = maskData[my * maskW + mx];
-      const idx = (y * width + x) * 4;
-
-      // 境界を滑らかにするため 0.35〜0.75 の範囲でソフトフェザーを掛ける
-      if (prob <= 0.35) {
-        dst[idx + 3] = 0;
-      } else {
-        const alpha = prob >= 0.75 ? 255 : Math.round(((prob - 0.35) / 0.4) * 255);
-        dst[idx] = src[idx];
-        dst[idx + 1] = src[idx + 1];
-        dst[idx + 2] = src[idx + 2];
-        dst[idx + 3] = alpha;
-      }
-    }
-  }
-
-  dstCtx.putImageData(dstImg, 0, 0);
 }
 
 /**
