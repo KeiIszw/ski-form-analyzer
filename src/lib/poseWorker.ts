@@ -17,6 +17,7 @@ import {
   computeTrackingRoi,
   decodeRtmposeSimccToLandmarks33,
   decodeVitPoseHeatmapsToLandmarks33,
+  evaluatePoseTrackingConfidence,
   parseDeimv2CocoPersonBoxesInRoi,
   rgbaToDeimv2CocoRgbTensor,
   rgbaToRtmposeRgbTensor,
@@ -54,6 +55,8 @@ export type PoseWorkerRequest =
       prevBox: DetectedBox | null;
       missedCount: number;
       targetHintNorm: { x: number; y: number } | null;
+      /** true の場合、直前骨格から推定した prevBox で DEIMv2 検出を省略し、低信頼時のみ自動フォールバックする。 */
+      skipDetector?: boolean;
     };
 
 /** Worker からメインスレッドへ返すメッセージ。 */
@@ -68,6 +71,7 @@ export type PoseWorkerResponse =
       landmarks: LandmarkPoint[] | null;
       activeBox: DetectedBox | null;
       detectedThisFrame: boolean;
+      usedDetector: boolean;
     }
   | {
       type: 'error';
@@ -211,19 +215,133 @@ async function runDetectorOnRoi(
   }
 }
 
-/** 1フレームの ImageBitmap に対して追尾 ROI 検出 → ネイティブ解像度クロップ → 骨格推定を実行する。 */
+/** 指定クロップ枠に対して第2段骨格推定モデル（RTMPose-M / ViTPose-Base）を実行する。 */
+async function runPoseOnBox(
+  pose: ort.InferenceSession,
+  poseKind: PoseModelKind,
+  bitmap: ImageBitmap,
+  box: DetectedBox,
+  origWidth: number,
+  origHeight: number,
+  cCtx: OffscreenCanvasRenderingContext2D,
+): Promise<LandmarkPoint[] | null> {
+  const cropSpec = computeRtmposeCropSpec(box, origWidth, origHeight);
+  cCtx.fillStyle = '#000000';
+  cCtx.fillRect(0, 0, RTMPOSE_INPUT_WIDTH, RTMPOSE_INPUT_HEIGHT);
+  if (cropSpec.srcRect.width > 0 && cropSpec.srcRect.height > 0) {
+    cCtx.drawImage(
+      bitmap,
+      cropSpec.srcRect.x,
+      cropSpec.srcRect.y,
+      cropSpec.srcRect.width,
+      cropSpec.srcRect.height,
+      cropSpec.dstRect.x,
+      cropSpec.dstRect.y,
+      cropSpec.dstRect.width,
+      cropSpec.dstRect.height,
+    );
+  }
+
+  const cropImageData = cCtx.getImageData(0, 0, RTMPOSE_INPUT_WIDTH, RTMPOSE_INPUT_HEIGHT);
+  poseBuffer = rgbaToRtmposeRgbTensor(
+    cropImageData.data,
+    RTMPOSE_INPUT_WIDTH,
+    RTMPOSE_INPUT_HEIGHT,
+    poseBuffer,
+  );
+
+  const poseInputName = pose.inputNames[0] ?? 'input';
+  const poseTensor = new ort.Tensor('float32', poseBuffer, [
+    1,
+    3,
+    RTMPOSE_INPUT_HEIGHT,
+    RTMPOSE_INPUT_WIDTH,
+  ]);
+
+  try {
+    const poseResults = await pose.run({ [poseInputName]: poseTensor });
+    if (poseKind === 'vitpose') {
+      const hmName = pose.outputNames[0] ?? 'heatmaps';
+      const hmTensor = poseResults[hmName];
+      try {
+        const numKp = Number(hmTensor.dims[1] ?? 17);
+        const hmH = Number(hmTensor.dims[2] ?? 64);
+        const hmW = Number(hmTensor.dims[3] ?? 48);
+        return decodeVitPoseHeatmapsToLandmarks33(
+          hmTensor.data as Float32Array,
+          cropSpec,
+          origWidth,
+          origHeight,
+          numKp,
+          hmW,
+          hmH,
+        );
+      } finally {
+        hmTensor.dispose();
+      }
+    } else {
+      const sxName = pose.outputNames[0] ?? 'simcc_x';
+      const syName = pose.outputNames[1] ?? 'simcc_y';
+      const sxTensor = poseResults[sxName];
+      const syTensor = poseResults[syName];
+      try {
+        const numKp = Number(sxTensor.dims[1] ?? 26);
+        return decodeRtmposeSimccToLandmarks33(
+          sxTensor.data as Float32Array,
+          syTensor.data as Float32Array,
+          numKp,
+          cropSpec,
+          origWidth,
+          origHeight,
+        );
+      } finally {
+        sxTensor.dispose();
+        syTensor.dispose();
+      }
+    }
+  } finally {
+    poseTensor.dispose();
+  }
+}
+
+/** 1フレームの ImageBitmap に対して追尾 ROI 検出（または骨格追尾省略）→ 骨格推定を実行する。 */
 async function inferFrameInWorker(req: Extract<PoseWorkerRequest, { type: 'infer' }>): Promise<{
   landmarks: LandmarkPoint[] | null;
   activeBox: DetectedBox | null;
   detectedThisFrame: boolean;
+  usedDetector: boolean;
 }> {
-  const { bitmap, origWidth, origHeight, prevBox, missedCount, targetHintNorm } = req;
+  const { bitmap, origWidth, origHeight, prevBox, missedCount, targetHintNorm, skipDetector } = req;
   try {
     const [detector, pose] = await Promise.all([
       getOrCreateSession(req.detectorUrl),
       getOrCreateSession(req.poseUrl),
     ]);
     const { dCtx, cCtx } = ensureCanvases();
+
+    // 高速化パス: 直前骨格から推定した枠が十分信頼できる間は DEIMv2-N を省略して直接骨格推定する
+    if (skipDetector && prevBox) {
+      const trackedLandmarks = await runPoseOnBox(
+        pose,
+        req.poseKind,
+        bitmap,
+        prevBox,
+        origWidth,
+        origHeight,
+        cCtx,
+      );
+      const { avgCoreConfidence, coreAllVisible } =
+        evaluatePoseTrackingConfidence(trackedLandmarks);
+      if (coreAllVisible && avgCoreConfidence >= 0.48) {
+        return {
+          landmarks: trackedLandmarks,
+          activeBox: prevBox,
+          detectedThisFrame: true,
+          usedDetector: false,
+        };
+      }
+      // 信頼度が下がったフレームはそのまま DEIMv2-N 再検出へ自動フォールバックする
+    }
 
     const fullRoi: PixelRect = { x: 0, y: 0, width: origWidth, height: origHeight };
     const focusedRoi = prevBox
@@ -260,89 +378,20 @@ async function inferFrameInWorker(req: Extract<PoseWorkerRequest, { type: 'infer
       targetBox ?? (prevBox && missedCount < MAX_MISSED_DETECTION_HOLD ? prevBox : null);
 
     if (!activeBox) {
-      return { landmarks: null, activeBox: null, detectedThisFrame: false };
+      return { landmarks: null, activeBox: null, detectedThisFrame: false, usedDetector: true };
     }
 
-    const cropSpec = computeRtmposeCropSpec(activeBox, origWidth, origHeight);
-    cCtx.fillStyle = '#000000';
-    cCtx.fillRect(0, 0, RTMPOSE_INPUT_WIDTH, RTMPOSE_INPUT_HEIGHT);
-    if (cropSpec.srcRect.width > 0 && cropSpec.srcRect.height > 0) {
-      cCtx.drawImage(
-        bitmap,
-        cropSpec.srcRect.x,
-        cropSpec.srcRect.y,
-        cropSpec.srcRect.width,
-        cropSpec.srcRect.height,
-        cropSpec.dstRect.x,
-        cropSpec.dstRect.y,
-        cropSpec.dstRect.width,
-        cropSpec.dstRect.height,
-      );
-    }
-
-    const cropImageData = cCtx.getImageData(0, 0, RTMPOSE_INPUT_WIDTH, RTMPOSE_INPUT_HEIGHT);
-    poseBuffer = rgbaToRtmposeRgbTensor(
-      cropImageData.data,
-      RTMPOSE_INPUT_WIDTH,
-      RTMPOSE_INPUT_HEIGHT,
-      poseBuffer,
+    const landmarks = await runPoseOnBox(
+      pose,
+      req.poseKind,
+      bitmap,
+      activeBox,
+      origWidth,
+      origHeight,
+      cCtx,
     );
 
-    const poseInputName = pose.inputNames[0] ?? 'input';
-    const poseTensor = new ort.Tensor('float32', poseBuffer, [
-      1,
-      3,
-      RTMPOSE_INPUT_HEIGHT,
-      RTMPOSE_INPUT_WIDTH,
-    ]);
-
-    let landmarks: LandmarkPoint[] | null = null;
-    try {
-      const poseResults = await pose.run({ [poseInputName]: poseTensor });
-      if (req.poseKind === 'vitpose') {
-        const hmName = pose.outputNames[0] ?? 'heatmaps';
-        const hmTensor = poseResults[hmName];
-        try {
-          const numKp = Number(hmTensor.dims[1] ?? 17);
-          const hmH = Number(hmTensor.dims[2] ?? 64);
-          const hmW = Number(hmTensor.dims[3] ?? 48);
-          landmarks = decodeVitPoseHeatmapsToLandmarks33(
-            hmTensor.data as Float32Array,
-            cropSpec,
-            origWidth,
-            origHeight,
-            numKp,
-            hmW,
-            hmH,
-          );
-        } finally {
-          hmTensor.dispose();
-        }
-      } else {
-        const sxName = pose.outputNames[0] ?? 'simcc_x';
-        const syName = pose.outputNames[1] ?? 'simcc_y';
-        const sxTensor = poseResults[sxName];
-        const syTensor = poseResults[syName];
-        try {
-          const numKp = Number(sxTensor.dims[1] ?? 26);
-          landmarks = decodeRtmposeSimccToLandmarks33(
-            sxTensor.data as Float32Array,
-            syTensor.data as Float32Array,
-            numKp,
-            cropSpec,
-            origWidth,
-            origHeight,
-          );
-        } finally {
-          sxTensor.dispose();
-          syTensor.dispose();
-        }
-      }
-    } finally {
-      poseTensor.dispose();
-    }
-
-    return { landmarks, activeBox, detectedThisFrame };
+    return { landmarks, activeBox, detectedThisFrame, usedDetector: true };
   } finally {
     // 転送された ImageBitmap は毎フレーム即座に解放して GPU/RAM 圧迫を防ぐ
     bitmap.close();
@@ -371,6 +420,7 @@ self.onmessage = (event: MessageEvent<PoseWorkerRequest>) => {
           landmarks: out.landmarks,
           activeBox: out.activeBox,
           detectedThisFrame: out.detectedThisFrame,
+          usedDetector: out.usedDetector,
         };
         self.postMessage(msg);
       }

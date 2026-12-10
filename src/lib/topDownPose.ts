@@ -770,3 +770,110 @@ export function mapCocoWholeBody133ToLandmarks33(
 
   return landmarks;
 }
+
+/** 骨格追尾バウンディングボックス推定に使用する全身主要関節インデックス。 */
+const TRACKING_LANDMARK_INDICES = [
+  0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+] as const;
+
+/** 体幹・脚部の必須 6 関節インデックス（左右肩・腰・足首）。 */
+const CORE_CONFIDENCE_INDICES = [11, 12, 23, 24, 27, 28] as const;
+
+/**
+ * 推定済み 33 点ランドマークの体幹・脚部信頼度を評価し、
+ * 次フレームで DEIMv2 検出器を省略して骨格追尾できるかを判定するためのスコアを返す。
+ */
+export function evaluatePoseTrackingConfidence(landmarks: LandmarkPoint[] | null): {
+  avgCoreConfidence: number;
+  coreAllVisible: boolean;
+} {
+  if (!landmarks || landmarks.length <= 28) {
+    return { avgCoreConfidence: 0, coreAllVisible: false };
+  }
+  let sum = 0;
+  let coreAllVisible = true;
+  for (const idx of CORE_CONFIDENCE_INDICES) {
+    const v = landmarks[idx]?.visibility ?? 0;
+    sum += v;
+    if (v < 0.28) {
+      coreAllVisible = false;
+    }
+  }
+  return {
+    avgCoreConfidence: sum / CORE_CONFIDENCE_INDICES.length,
+    coreAllVisible,
+  };
+}
+
+/**
+ * 前フレームの骨格ランドマークから次フレームの人物バウンディングボックスを推定する。
+ *
+ * DEIMv2-N (640×640) を毎フレーム回さず、高信頼な骨格座標＋速度予測から次フレームのクロップ枠を
+ * 直接算出して第2段骨格モデルへ渡すことで、スマホを含む全端末で解析速度を大幅に高速化する。
+ * 信頼度が不足する場合は null を返し、自動的に DEIMv2-N の再検出へフォールバックさせる。
+ */
+export function estimateTrackingBoxFromLandmarks(
+  landmarks: LandmarkPoint[] | null,
+  origWidth: number,
+  origHeight: number,
+  prevBox: DetectedBox | null = null,
+  velocityPx: { vx: number; vy: number } = { vx: 0, vy: 0 },
+): DetectedBox | null {
+  if (!landmarks || landmarks.length <= 28) return null;
+  const { avgCoreConfidence, coreAllVisible } = evaluatePoseTrackingConfidence(landmarks);
+  if (!coreAllVisible || avgCoreConfidence < 0.45) return null;
+
+  const safeW = Math.max(1, origWidth);
+  const safeH = Math.max(1, origHeight);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let count = 0;
+
+  for (const idx of TRACKING_LANDMARK_INDICES) {
+    const pt = landmarks[idx];
+    if (!pt || (pt.visibility ?? 0) < 0.28) continue;
+    const px = pt.x * safeW;
+    const py = pt.y * safeH;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+    count += 1;
+  }
+
+  if (count < 6 || maxY <= minY) return null;
+
+  const rawW = Math.max(8, maxX - minX);
+  const rawH = Math.max(12, maxY - minY);
+
+  // ヘルメット頭頂・スキーブーツ・高速滑走時の移動余白を見込んで外接枠を拡張する
+  const padX = Math.max(rawW * 0.26, rawH * 0.18, 12);
+  const padTop = Math.max(rawH * 0.25, 14);
+  const padBottom = Math.max(rawH * 0.16, 10);
+
+  let cx = (minX + maxX) * 0.5 + velocityPx.vx * 0.55;
+  let cy = (minY - padTop + (maxY + padBottom)) * 0.5 + velocityPx.vy * 0.55;
+  let boxW = rawW + padX * 2;
+  let boxH = rawH + padTop + padBottom;
+
+  // 片腕・片足の一時的な遮蔽で枠サイズが急縮小しないよう直前枠と緩やかにブレンドする
+  if (prevBox) {
+    const prevW = Math.max(8, prevBox.x2 - prevBox.x1);
+    const prevH = Math.max(12, prevBox.y2 - prevBox.y1);
+    boxW = Math.max(boxW, prevW * 0.88);
+    boxH = Math.max(boxH, prevH * 0.88);
+    cx = Math.max(0, Math.min(safeW, cx));
+    cy = Math.max(0, Math.min(safeH, cy));
+  }
+
+  const x1 = Math.max(0, cx - boxW * 0.5);
+  const y1 = Math.max(0, cy - boxH * 0.5);
+  const x2 = Math.min(safeW, cx + boxW * 0.5);
+  const y2 = Math.min(safeH, cy + boxH * 0.5);
+  if (x2 - x1 < 8 || y2 - y1 < 12) return null;
+
+  return { x1, y1, x2, y2, score: avgCoreConfidence };
+}

@@ -17,6 +17,7 @@
 
 import * as ort from 'onnxruntime-web';
 import type { AnalysisSettings, AnalyzedRun, FrameMetrics, LandmarkPoint } from '../types';
+import { getDevicePerformanceProfile } from './device';
 import {
   computeFrameMetrics,
   detectTurns,
@@ -32,6 +33,7 @@ import {
   computeTrackingRoi,
   decodeRtmposeSimccToLandmarks33,
   decodeVitPoseHeatmapsToLandmarks33,
+  estimateTrackingBoxFromLandmarks,
   parseDeimv2CocoPersonBoxesInRoi,
   rgbaToDeimv2CocoRgbTensor,
   rgbaToRtmposeRgbTensor,
@@ -86,6 +88,7 @@ interface FrameInferenceOutput {
   landmarks: LandmarkPoint[] | null;
   activeBox: DetectedBox | null;
   detectedThisFrame: boolean;
+  usedDetector: boolean;
 }
 
 /** アプリの BASE_URL と現在オリジンからモデル静的アセットの絶対 URL を解決する。 */
@@ -238,6 +241,7 @@ class PoseWorkerClient {
     prevBox: DetectedBox | null;
     missedCount: number;
     targetHintNorm: { x: number; y: number } | null;
+    skipDetector?: boolean;
     signal?: AbortSignal;
   }): Promise<FrameInferenceOutput> {
     const id = this.nextId++;
@@ -254,6 +258,7 @@ class PoseWorkerClient {
         prevBox: params.prevBox,
         missedCount: params.missedCount,
         targetHintNorm: params.targetHintNorm,
+        skipDetector: params.skipDetector,
       },
       [params.bitmap],
       30_000,
@@ -266,6 +271,7 @@ class PoseWorkerClient {
       landmarks: res.landmarks,
       activeBox: res.activeBox,
       detectedThisFrame: res.detectedThisFrame,
+      usedDetector: res.usedDetector,
     };
   }
 }
@@ -484,6 +490,7 @@ async function inferFrameFallback(params: {
       landmarks: null,
       activeBox: null,
       detectedThisFrame: false,
+      usedDetector: true,
       detBuffer: detBuffer ?? new Float32Array(0),
       poseBuffer,
     };
@@ -568,6 +575,7 @@ async function inferFrameFallback(params: {
     landmarks,
     activeBox,
     detectedThisFrame,
+    usedDetector: true,
     detBuffer: detBuffer ?? new Float32Array(0),
     poseBuffer,
   };
@@ -886,8 +894,14 @@ export async function analyzeVideoRange(
   }
 
   try {
+    const profile = getDevicePerformanceProfile();
     const origWidth = video.videoWidth || 640;
     const origHeight = video.videoHeight || 360;
+    // 4K 動画等のスマホメモリ圧迫を防ぐため、Worker 転送用の ImageBitmap は端末上限長辺へ縮小する
+    const inferScale = Math.min(1, profile.maxInferenceLongEdge / Math.max(origWidth, origHeight));
+    const inferWidth = Math.max(16, Math.round(origWidth * inferScale));
+    const inferHeight = Math.max(16, Math.round(origHeight * inferScale));
+    const needsBitmapResize = inferScale < 0.999;
 
     // フォールバック経路のみメインスレッド作業用 Canvas を確保する
     let detCanvas: HTMLCanvasElement | null = null;
@@ -922,9 +936,14 @@ export async function analyzeVideoRange(
     const thumbIndex = Math.floor(timestamps.length * 0.35);
 
     let prevBox: DetectedBox | null = null;
+    let prevCenter: { x: number; y: number } | null = null;
+    let velocityPx = { vx: 0, vy: 0 };
+    let prevLandmarks: LandmarkPoint[] | null = null;
+    let framesSinceDetector = 0;
     let missedCount = 0;
     let detBuffer: Float32Array | undefined;
     let poseBuffer: Float32Array | undefined;
+    const loopStartMs = performance.now();
 
     for (let i = 0; i < timestamps.length; i += 1) {
       if (signal?.aborted) {
@@ -935,22 +954,63 @@ export async function analyzeVideoRange(
       // requestVideoFrameCallback から得た実デコードフレームの正確な PTS を記録し、GOP 境界ズレを防ぐ
       const actualTimeSec = await seekVideoTo(video, t, signal);
 
+      // 直前骨格の信頼度が高い間は DEIMv2-N をスキップし、骨格から予測したクロップ枠で直接第2段を回す
+      let trackedBox: DetectedBox | null = null;
+      let skipDetector = false;
+      if (
+        useWorker &&
+        prevBox &&
+        prevLandmarks &&
+        framesSinceDetector < profile.detectorRefreshInterval - 1
+      ) {
+        trackedBox = estimateTrackingBoxFromLandmarks(
+          prevLandmarks,
+          inferWidth,
+          inferHeight,
+          prevBox,
+          velocityPx,
+        );
+        if (trackedBox) {
+          skipDetector = true;
+        }
+      }
+
       let stepOut: FrameInferenceOutput;
+      let usedWidth = inferWidth;
+      let usedHeight = inferHeight;
       if (useWorker) {
-        const bitmap = await createImageBitmap(video);
+        let bitmap: ImageBitmap;
+        if (needsBitmapResize) {
+          try {
+            bitmap = await createImageBitmap(video, {
+              resizeWidth: inferWidth,
+              resizeHeight: inferHeight,
+              resizeQuality: 'medium',
+            });
+          } catch {
+            bitmap = await createImageBitmap(video);
+            usedWidth = origWidth;
+            usedHeight = origHeight;
+          }
+        } else {
+          bitmap = await createImageBitmap(video);
+        }
         stepOut = await workerClient.inferFrame({
           detectorUrl,
           poseUrl,
           poseKind: spec.kind,
           bitmap,
-          origWidth,
-          origHeight,
-          prevBox,
+          origWidth: usedWidth,
+          origHeight: usedHeight,
+          prevBox: skipDetector && trackedBox && usedWidth === inferWidth ? trackedBox : prevBox,
           missedCount,
           targetHintNorm: settings.initialTargetPoint ?? null,
+          skipDetector: skipDetector && usedWidth === inferWidth,
           signal,
         });
       } else {
+        usedWidth = origWidth;
+        usedHeight = origHeight;
         const fb = await inferFrameFallback({
           detector: fallbackSessions!.detector,
           pose: fallbackSessions!.pose,
@@ -972,14 +1032,33 @@ export async function analyzeVideoRange(
         stepOut = fb;
       }
 
-      if (stepOut.detectedThisFrame) {
+      if (stepOut.detectedThisFrame && stepOut.activeBox) {
+        const nextCenter = {
+          x: (stepOut.activeBox.x1 + stepOut.activeBox.x2) * 0.5,
+          y: (stepOut.activeBox.y1 + stepOut.activeBox.y2) * 0.5,
+        };
+        if (prevCenter) {
+          velocityPx = {
+            vx: nextCenter.x - prevCenter.x,
+            vy: nextCenter.y - prevCenter.y,
+          };
+        }
+        prevCenter = nextCenter;
         prevBox = stepOut.activeBox;
+        prevLandmarks = stepOut.landmarks;
         missedCount = 0;
+        framesSinceDetector = stepOut.usedDetector ? 0 : framesSinceDetector + 1;
       } else if (stepOut.activeBox) {
         missedCount += 1;
+        prevLandmarks = null;
+        framesSinceDetector = profile.detectorRefreshInterval;
       } else {
         prevBox = null;
+        prevCenter = null;
+        velocityPx = { vx: 0, vy: 0 };
+        prevLandmarks = null;
         missedCount = 0;
+        framesSinceDetector = profile.detectorRefreshInterval;
       }
 
       if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
@@ -993,21 +1072,28 @@ export async function analyzeVideoRange(
       );
       if (stepOut.activeBox) {
         frameMetric.bbox = {
-          x: Math.round((stepOut.activeBox.x1 / origWidth) * 10000) / 10000,
-          y: Math.round((stepOut.activeBox.y1 / origHeight) * 10000) / 10000,
+          x: Math.round((stepOut.activeBox.x1 / usedWidth) * 10000) / 10000,
+          y: Math.round((stepOut.activeBox.y1 / usedHeight) * 10000) / 10000,
           width:
-            Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / origWidth) * 10000) / 10000,
+            Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / usedWidth) * 10000) / 10000,
           height:
-            Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / origHeight) * 10000) / 10000,
+            Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / usedHeight) * 10000) / 10000,
         };
       }
       frames.push(frameMetric);
 
-      const pct = 10 + Math.round(((i + 1) / timestamps.length) * 85);
+      const done = i + 1;
+      const pct = 10 + Math.round((done / timestamps.length) * 85);
+      let etaLabel = '';
+      if (done >= 3 && done < timestamps.length) {
+        const avgMs = (performance.now() - loopStartMs) / done;
+        const remSec = Math.max(1, Math.round(((timestamps.length - done) * avgMs) / 1000));
+        etaLabel = `・残り約${remSec}秒`;
+      }
       onProgress({
         phase: 'analyzing',
         percent: pct,
-        message: `${spec.label} 解析中 (${i + 1} / ${timestamps.length})`,
+        message: `${spec.label} 解析中 (${done} / ${timestamps.length}${etaLabel})`,
       });
 
       if (!useWorker) {

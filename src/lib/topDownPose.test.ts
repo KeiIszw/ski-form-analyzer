@@ -15,6 +15,8 @@ import {
   computeTrackingRoi,
   decodeRtmposeSimccToLandmarks33,
   decodeVitPoseHeatmapsToLandmarks33,
+  estimateTrackingBoxFromLandmarks,
+  evaluatePoseTrackingConfidence,
   mapCocoWholeBody133ToLandmarks33,
   parseDeimv2BodyBoxes,
   parseDeimv2BodyBoxesInRoi,
@@ -212,5 +214,31 @@ describe('DEIMv2-COCO & ViTPose / RTMPose-SimCC decoders', () => {
     expect(lm[31].x).toBeCloseTo(196 / 1000, 4);
     expect(lm[31].y).toBeCloseTo(228 / 1000, 4);
     expect(lm[31].visibility).toBeCloseTo(0.72, 4);
+  });
+
+  it('高信頼な骨格ランドマークから次フレーム追尾用バウンディングボックスを速度予測付きで算出する', () => {
+    const lm = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0 }));
+    lm[11] = { x: 0.45, y: 0.35, z: 0, visibility: 0.9 };
+    lm[12] = { x: 0.55, y: 0.35, z: 0, visibility: 0.9 };
+    lm[23] = { x: 0.46, y: 0.55, z: 0, visibility: 0.88 };
+    lm[24] = { x: 0.54, y: 0.55, z: 0, visibility: 0.88 };
+    lm[27] = { x: 0.44, y: 0.78, z: 0, visibility: 0.85 };
+    lm[28] = { x: 0.56, y: 0.78, z: 0, visibility: 0.85 };
+
+    const conf = evaluatePoseTrackingConfidence(lm);
+    expect(conf.coreAllVisible).toBe(true);
+    expect(conf.avgCoreConfidence).toBeGreaterThan(0.8);
+
+    const box = estimateTrackingBoxFromLandmarks(lm, 1000, 1000, null, { vx: 20, vy: 0 });
+    expect(box).not.toBeNull();
+    // 速度予測 (vx=20 * 0.55 = +11px) により中心が 500px より右へシフトし、頭頂・足元余白も含む
+    const cx = (box!.x1 + box!.x2) * 0.5;
+    expect(cx).toBeGreaterThan(505);
+    expect(box!.y1).toBeLessThan(350);
+    expect(box!.y2).toBeGreaterThan(780);
+
+    // 信頼度が低い場合は null を返して検出器フォールバックを促す
+    lm[27].visibility = 0.1;
+    expect(estimateTrackingBoxFromLandmarks(lm, 1000, 1000)).toBeNull();
   });
 });

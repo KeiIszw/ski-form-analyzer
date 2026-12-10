@@ -15,6 +15,7 @@ import type {
   LandmarkPoint,
   TurnSegment,
 } from '../types';
+import { getDevicePerformanceProfile } from '../lib/device';
 import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
@@ -60,9 +61,6 @@ type VideoFrameCallbackVideo = HTMLVideoElement & {
   cancelVideoFrameCallback?: (handle: number) => void;
 };
 
-/** スマホでも安全に完走しやすい推奨最大区間長（秒）。 */
-const RECOMMENDED_MAX_RANGE_SEC = 20;
-
 /** 30fps 動画向けの標準1コマ送り幅（秒）。 */
 const FRAME_STEP_SEC = 1 / 30;
 
@@ -74,6 +72,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   currentRun,
   onRunAnalyzed,
 }) => {
+  const deviceProfile = useMemo(() => getDevicePerformanceProfile(), []);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -84,6 +83,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const isBusyRef = useRef(false);
   const isPlayingRef = useRef(false);
   const lastMediaTimeRef = useRef(0);
+  const lockOnDraggingRef = useRef(false);
   /** 停止中シークの rVFC 発火を追跡し、同一シークでの重複描画を防ぐトークン。 */
   const seekPaintTokenRef = useRef(0);
   const pendingSeekRvfcRef = useRef<number | null>(null);
@@ -95,10 +95,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [highlightedMetric, setHighlightedMetric] = useState<HighlightMetricKey | null>(null);
-  const [showGauge, setShowGauge] = useState(true);
+  // スマホでは横幅を確保するため初期状態は内傾角ゲージを閉じて動画全面表示にする
+  const [showGauge, setShowGauge] = useState(!deviceProfile.isMobile);
   const [centerTrack, setCenterTrack] = useState(true);
   const [trackZoom, setTrackZoom] = useState<1.0 | 1.35>(1.0);
   const [targetPoint, setTargetPoint] = useState<{ x: number; y: number } | null>(null);
+  const [isLockOnMode, setIsLockOnMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
 
@@ -111,8 +113,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [markupCanvasTick, setMarkupCanvasTick] = useState(0);
 
   const [startSec, setStartSec] = useState(0);
-  const [endSec, setEndSec] = useState(15);
-  const [sampleFps, setSampleFps] = useState(12);
+  const [endSec, setEndSec] = useState(deviceProfile.recommendedMaxRangeSec);
+  const [sampleFps, setSampleFps] = useState(deviceProfile.defaultSampleFps);
   const [cameraView, setCameraView] = useState<CameraViewAngle>('front');
   const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('lite');
 
@@ -144,6 +146,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setCurrentTimeSec(0);
     setIsPlaying(false);
     setTargetPoint(null);
+    setIsLockOnMode(false);
     setHighlightedMetric(null);
     setShapes([]);
     setDraftShape(null);
@@ -283,9 +286,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     lastMediaTimeRef.current = mediaTimeSec;
     const origW = video.videoWidth;
     const origH = video.videoHeight;
-    if (canvas.width !== origW || canvas.height !== origH) {
-      canvas.width = origW;
-      canvas.height = origH;
+    // iPhone 4K 動画等で Safari の Canvas メモリ上限を超えないよう端末上限長辺へ丸める
+    const dispScale = Math.min(1, deviceProfile.maxDisplayLongEdge / Math.max(origW, origH));
+    const drawW = Math.max(16, Math.round(origW * dispScale));
+    const drawH = Math.max(16, Math.round(origH * dispScale));
+    if (canvas.width !== drawW || canvas.height !== drawH) {
+      canvas.width = drawW;
+      canvas.height = drawH;
     }
 
     const ctx = canvas.getContext('2d');
@@ -296,7 +303,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         ? sampleTrackingViewport(state.trackingCamera, mediaTimeSec)
         : IDENTITY_VIEWPORT;
 
-    ctx.clearRect(0, 0, origW, origH);
+    ctx.clearRect(0, 0, drawW, drawH);
     ctx.drawImage(
       video,
       vp.cropX * origW,
@@ -305,8 +312,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       vp.cropH * origH,
       0,
       0,
-      origW,
-      origH,
+      drawW,
+      drawH,
     );
 
     if ((state.showSkeleton || state.highlightedMetric) && state.frames.length > 0) {
@@ -321,7 +328,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         }));
         if (state.showSkeleton) {
           const baseAlpha = state.highlightedMetric ? 0.42 : 0.9;
-          drawSkeletonOnCanvas(ctx, projected, origW, origH, 0, baseAlpha, 1);
+          drawSkeletonOnCanvas(ctx, projected, drawW, drawH, 0, baseAlpha, 1);
         }
         if (state.highlightedMetric) {
           drawMetricAngleHighlight(
@@ -329,8 +336,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
             state.highlightedMetric,
             projected,
             pose.nearestFrame,
-            origW,
-            origH,
+            drawW,
+            drawH,
             0,
             1,
           );
@@ -441,27 +448,60 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       setVideoAspect({ width: v.videoWidth, height: v.videoHeight });
     }
     setStartSec(0);
-    setEndSec(Math.min(dur, RECOMMENDED_MAX_RANGE_SEC));
+    setEndSec(Math.min(dur, deviceProfile.recommendedMaxRangeSec));
     v.playbackRate = playbackRate;
   };
 
-  /** 等倍表示中の動画タップで、解析対象スキーヤーの初期ロックオン位置を指定する。 */
-  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isAnalyzing || isExporting || drawTool !== 'none') return;
-    if (centerTrack && trackingCamera.length > 0) return;
+  /** スキーヤー指定モード中にタップ／ドラッグ位置を正規化ロックオン座標へ反映する。 */
+  const updateLockOnFromPointer = (clientX: number, clientY: number) => {
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
     setTargetPoint({ x, y });
+  };
+
+  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isLockOnMode || isAnalyzing || isExporting || drawTool !== 'none') return;
+    if (centerTrack && trackingCamera.length > 0) return;
+    lockOnDraggingRef.current = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    updateLockOnFromPointer(e.clientX, e.clientY);
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!lockOnDraggingRef.current) return;
+    updateLockOnFromPointer(e.clientX, e.clientY);
+  };
+
+  const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!lockOnDraggingRef.current) return;
+    lockOnDraggingRef.current = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    // 指を離した時点でロックオン確定し、以降のスマホ画面スクロールによる誤操作を防ぐ
+    setIsLockOnMode(false);
+  };
+
+  const handleToggleLockOnMode = () => {
+    setIsLockOnMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setDrawTool('none');
+      }
+      return next;
+    });
   };
 
   const handleToggleMarkupBar = () => {
     setShowMarkupBar((prev) => {
       const next = !prev;
-      if (!next) {
+      if (next) {
+        setIsLockOnMode(false);
+      } else {
         setDrawTool('none');
       }
       return next;
@@ -652,9 +692,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       );
       if (!controller.signal.aborted) {
         onRunAnalyzed(run);
+        setIsLockOnMode(false);
         if (run.summary.detectionRatePct > 0) {
           setCenterTrack(true);
-          setShowGauge(true);
+          if (!deviceProfile.isMobile) {
+            setShowGauge(true);
+          }
         }
         seekTo(settings.startSec);
       }
@@ -865,9 +908,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   };
 
   const rangeLength = Math.max(0, endSec - startSec);
+  const estimatedFrameCount = Math.max(1, Math.round(rangeLength * sampleFps) + 1);
   const gaugeVisible = Boolean(activeVideoRun && showGauge);
   const viewportHeightExpr = isAnyFullscreen ? '(100dvh - 88px)' : '62dvh';
   const busy = isAnalyzing || isExporting;
+  const canLockOn = !(centerTrack && trackingCamera.length > 0);
 
   return (
     <>
@@ -915,7 +960,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 <div className="video-stage">
                   <div
                     ref={viewportRef}
-                    className={`video-viewport ${!(centerTrack && trackingCamera.length > 0) ? 'tap-selectable' : ''}`}
+                    className={`video-viewport ${canLockOn && isLockOnMode ? 'lockon-active' : ''}`}
                     style={
                       videoAspect
                         ? {
@@ -924,12 +969,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                           }
                         : undefined
                     }
-                    onClick={handleViewportClick}
-                    title={
-                      centerTrack && trackingCamera.length > 0
-                        ? undefined
-                        : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
-                    }
+                    onPointerDown={handleViewportPointerDown}
+                    onPointerMove={handleViewportPointerMove}
+                    onPointerUp={handleViewportPointerUp}
+                    onPointerCancel={handleViewportPointerUp}
                   >
                     <video
                       key={videoUrl}
@@ -1143,6 +1186,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       内傾角ゲージ
                     </button>
                   )}
+                  {canLockOn && (
+                    <button
+                      type="button"
+                      className={`btn btn-chip ${isLockOnMode || targetPoint ? 'active' : ''}`}
+                      aria-pressed={isLockOnMode}
+                      onClick={handleToggleLockOnMode}
+                    >
+                      {isLockOnMode ? '対象をタップ中…' : targetPoint ? '対象指定済' : '対象指定'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`btn btn-chip ${showMarkupBar ? 'active' : ''}`}
@@ -1325,22 +1378,36 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               </div>
             )}
 
-            {!(centerTrack && trackingCamera.length > 0) && (
+            {canLockOn && (isLockOnMode || targetPoint) && (
               <div className="row-between muted" style={{ marginTop: 6 }}>
                 <span>
-                  {targetPoint
-                    ? `初期ロックオン指定済み (${Math.round(targetPoint.x * 100)}%, ${Math.round(targetPoint.y * 100)}%) — この周辺を中央トリミングして検出します`
-                    : '任意: 動画上のスキーヤーをタップすると初回から周辺を中央トリミングして追尾できます'}
+                  {isLockOnMode
+                    ? '動画上のスキーヤーをタップ／ドラッグして離すとロックオンします'
+                    : `ロックオン済み (${Math.round(targetPoint!.x * 100)}%, ${Math.round(targetPoint!.y * 100)}%)`}
                 </span>
-                {targetPoint && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setTargetPoint(null)}
-                  >
-                    解除
-                  </button>
-                )}
+                <div className="row">
+                  {targetPoint && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setTargetPoint(null);
+                        setIsLockOnMode(false);
+                      }}
+                    >
+                      解除
+                    </button>
+                  )}
+                  {isLockOnMode && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setIsLockOnMode(false)}
+                    >
+                      キャンセル
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1351,29 +1418,32 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   startSec={startSec}
                   endSec={endSec}
                   currentTimeSec={currentTimeSec}
-                  onChangeStart={(val) => {
+                  onChangeStart={(val, shouldSeek) => {
                     setStartSec(val);
-                    seekTo(val);
+                    if (shouldSeek) seekTo(val);
                   }}
-                  onChangeEnd={(val) => {
+                  onChangeEnd={(val, shouldSeek) => {
                     setEndSec(val);
-                    seekTo(val);
+                    if (shouldSeek) seekTo(val);
                   }}
                 />
 
-                {rangeLength > RECOMMENDED_MAX_RANGE_SEC && (
+                {rangeLength > deviceProfile.recommendedMaxRangeSec && (
                   <div className="warning-banner" style={{ marginTop: 8 }}>
-                    スマホでは {RECOMMENDED_MAX_RANGE_SEC} 秒以内に絞るとメモリ不足を防ぎ高速に解析できます。
+                    {deviceProfile.isMobile
+                      ? `スマホでは ${deviceProfile.recommendedMaxRangeSec} 秒以内に絞ると待ち時間を短縮し安定動作します。`
+                      : `長時間の解析は ${deviceProfile.recommendedMaxRangeSec} 秒以内に絞ると高速に完了します。`}
                   </div>
                 )}
 
-                <div className="row" style={{ marginTop: 10 }}>
+                <div className="analysis-settings-grid" style={{ marginTop: 10 }}>
                   <select
                     className="select-input"
                     value={sampleFps}
                     onChange={(e) => setSampleFps(Number(e.target.value))}
                     aria-label="解析FPS"
                   >
+                    <option value={8}>8 fps（スマホ高速）</option>
                     <option value={10}>10 fps（高速・省メモリ）</option>
                     <option value={12}>12 fps（標準）</option>
                     <option value={20}>20 fps（滑らか）</option>
@@ -1402,11 +1472,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 <div className="row" style={{ marginTop: 12 }}>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="btn btn-primary analysis-run-btn"
                     disabled={busy}
                     onClick={handleRunAnalysis}
                   >
-                    {isAnalyzing ? '解析中…' : 'AIフォーム解析を実行'}
+                    {isAnalyzing
+                      ? '解析中…'
+                      : `AIフォーム解析を実行（約 ${estimatedFrameCount} フレーム）`}
                   </button>
                   {isAnalyzing && (
                     <button type="button" className="btn btn-danger" onClick={handleCancel}>
@@ -1533,20 +1605,83 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 };
 
 /**
- * 1本のバー上で開始・終了位置を操作できるデュアルサム「トリミング」スライダー。
+ * スマホのタッチ操作に最適化した Pointer Events 方式の1本バー「トリミング」スライダー。
+ *
+ * iOS Safari / Android Chrome で不安定な二重 `<input type="range">` を廃止し、
+ * バー上のどこを触っても近い方のハンドルを確実に掴め、指の上に現在時刻吹き出しを表示する。
  */
 const TrimRangeBar: React.FC<{
   durationSec: number;
   startSec: number;
   endSec: number;
   currentTimeSec: number;
-  onChangeStart: (sec: number) => void;
-  onChangeEnd: (sec: number) => void;
+  onChangeStart: (sec: number, shouldSeek: boolean) => void;
+  onChangeEnd: (sec: number, shouldSeek: boolean) => void;
 }> = ({ durationSec, startSec, endSec, currentTimeSec, onChangeStart, onChangeEnd }) => {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(null);
+  const lastSeekMsRef = useRef(0);
+
   const safeDur = Math.max(0.5, durationSec);
   const startPct = Math.max(0, Math.min(100, (startSec / safeDur) * 100));
   const endPct = Math.max(startPct, Math.min(100, (endSec / safeDur) * 100));
   const playheadPct = Math.max(0, Math.min(100, (currentTimeSec / safeDur) * 100));
+
+  const clientXToSec = (clientX: number): number => {
+    const el = trackRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.round(ratio * safeDur * 10) / 10;
+  };
+
+  const applyHandleSec = (handle: 'start' | 'end', rawSec: number, forceSeek: boolean) => {
+    const now = performance.now();
+    const shouldSeek = forceSeek || now - lastSeekMsRef.current >= 70;
+    if (shouldSeek) lastSeekMsRef.current = now;
+
+    if (handle === 'start') {
+      const next = Math.max(0, Math.min(rawSec, Math.max(0, endSec - 0.5)));
+      onChangeStart(Math.round(next * 10) / 10, shouldSeek);
+    } else {
+      const next = Math.min(safeDur, Math.max(rawSec, Math.min(safeDur, startSec + 0.5)));
+      onChangeEnd(Math.round(next * 10) / 10, shouldSeek);
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const sec = clientXToSec(e.clientX);
+    // 開始・終了ハンドルのうち指に近い方を自動選択（重なり時は進行方向を優先）
+    const distStart = Math.abs(sec - startSec);
+    const distEnd = Math.abs(sec - endSec);
+    const chosen: 'start' | 'end' =
+      distStart < distEnd || (distStart === distEnd && sec <= startSec) ? 'start' : 'end';
+    setDraggingHandle(chosen);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    applyHandleSec(chosen, sec, true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingHandle) return;
+    applyHandleSec(draggingHandle, clientXToSec(e.clientX), false);
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingHandle) return;
+    const finalSec = clientXToSec(e.clientX);
+    applyHandleSec(draggingHandle, finalSec, true);
+    setDraggingHandle(null);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleKeyAdjust = (handle: 'start' | 'end', e: React.KeyboardEvent<HTMLDivElement>) => {
+    const delta = e.key === 'ArrowRight' || e.key === 'ArrowUp' ? 0.5 : e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -0.5 : 0;
+    if (delta === 0) return;
+    e.preventDefault();
+    applyHandleSec(handle, (handle === 'start' ? startSec : endSec) + delta, true);
+  };
 
   return (
     <>
@@ -1556,42 +1691,52 @@ const TrimRangeBar: React.FC<{
           {startSec.toFixed(1)}s – {endSec.toFixed(1)}s（{Math.max(0, endSec - startSec).toFixed(1)}秒）
         </span>
       </div>
-      <div className="trim-slider">
-        <div className="trim-track">
+      <div
+        className="trim-slider-touch"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
+      >
+        <div ref={trackRef} className="trim-track">
           <div
             className="trim-fill"
             style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }}
           />
           <div className="trim-playhead" style={{ left: `${playheadPct}%` }} />
+
+          <div
+            role="slider"
+            tabIndex={0}
+            aria-label="トリミング開始位置"
+            aria-valuemin={0}
+            aria-valuemax={safeDur}
+            aria-valuenow={startSec}
+            className={`trim-handle start ${draggingHandle === 'start' ? 'dragging' : ''}`}
+            style={{ left: `${startPct}%`, zIndex: draggingHandle === 'start' ? 5 : 3 }}
+            onKeyDown={(e) => handleKeyAdjust('start', e)}
+          >
+            {draggingHandle === 'start' && (
+              <span className="trim-bubble">{startSec.toFixed(1)}s</span>
+            )}
+          </div>
+
+          <div
+            role="slider"
+            tabIndex={0}
+            aria-label="トリミング終了位置"
+            aria-valuemin={0}
+            aria-valuemax={safeDur}
+            aria-valuenow={endSec}
+            className={`trim-handle end ${draggingHandle === 'end' ? 'dragging' : ''}`}
+            style={{ left: `${endPct}%`, zIndex: draggingHandle === 'end' ? 5 : 4 }}
+            onKeyDown={(e) => handleKeyAdjust('end', e)}
+          >
+            {draggingHandle === 'end' && (
+              <span className="trim-bubble">{endSec.toFixed(1)}s</span>
+            )}
+          </div>
         </div>
-        <input
-          type="range"
-          className="trim-range-input start"
-          aria-label="トリミング開始位置"
-          min={0}
-          max={safeDur}
-          step={0.1}
-          value={startSec}
-          style={{ zIndex: startSec > safeDur * 0.85 ? 4 : 3 }}
-          onChange={(e) => {
-            const next = Math.min(Number(e.target.value), Math.max(0, endSec - 0.5));
-            onChangeStart(Math.max(0, Math.round(next * 10) / 10));
-          }}
-        />
-        <input
-          type="range"
-          className="trim-range-input end"
-          aria-label="トリミング終了位置"
-          min={0}
-          max={safeDur}
-          step={0.1}
-          value={endSec}
-          style={{ zIndex: 3 }}
-          onChange={(e) => {
-            const next = Math.max(Number(e.target.value), Math.min(safeDur, startSec + 0.5));
-            onChangeEnd(Math.min(safeDur, Math.round(next * 10) / 10));
-          }}
-        />
       </div>
     </>
   );
