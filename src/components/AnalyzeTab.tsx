@@ -99,6 +99,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [showAngles, setShowAngles] = useState(true);
   const [highlightedMetric, setHighlightedMetric] = useState<HighlightMetricKey | null>(null);
   // スマホでは横幅を確保するため初期状態は内傾角ゲージを閉じて動画全面表示にする
   const [showGauge, setShowGauge] = useState(!deviceProfile.isMobile);
@@ -652,7 +653,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       drawMarkupShape(ctx, shape, origW, origH);
     }
 
-    if (activeFrame?.detected) {
+    if (showAngles && activeFrame?.detected) {
       const pills = [
         `内傾 ${activeFrame.bodyInclinationDeg}°`,
         `外向傾 ${activeFrame.angulationDeg}°`,
@@ -765,6 +766,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         trackingCamera,
         centerTrack,
         showSkeleton,
+        showAngles,
         markupShapes: shapes,
         onProgress: (percent, message) => {
           if (!controller.signal.aborted) {
@@ -1097,8 +1099,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     )}
                   </div>
 
-                  {!busy && activeFrame?.detected && (
-                    <div className="hud-overlay" role="group" aria-label="フォーム角度ハイライト切替">
+                  {!busy && showAngles && activeFrame?.detected && (
+                    <div
+                      className="hud-overlay"
+                      role="group"
+                      aria-label="フォーム角度ハイライト切替"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
                       {(
                         [
                           ['inclination', `内傾 ${activeFrame.bodyInclinationDeg}°`],
@@ -1261,6 +1268,20 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onChange={(e) => setShowSkeleton(e.target.checked)}
                     />
                     骨格表示
+                  </label>
+                  <label className="row muted" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={showAngles}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setShowAngles(next);
+                        if (!next) {
+                          setHighlightedMetric(null);
+                        }
+                      }}
+                    />
+                    角度表示
                   </label>
                 </div>
 

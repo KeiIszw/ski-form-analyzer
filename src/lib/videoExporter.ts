@@ -56,6 +56,7 @@ export async function exportAnnotatedVideo(params: {
   trackingCamera: TrackingKeyframe[];
   centerTrack: boolean;
   showSkeleton: boolean;
+  showAngles?: boolean;
   markupShapes?: StrokeShape[];
   onProgress?: (percent: number, message: string) => void;
   signal?: AbortSignal;
@@ -66,6 +67,7 @@ export async function exportAnnotatedVideo(params: {
     trackingCamera,
     centerTrack,
     showSkeleton,
+    showAngles = true,
     markupShapes = [],
     onProgress,
     signal,
@@ -151,7 +153,7 @@ export async function exportAnnotatedVideo(params: {
       drawMarkupShape(ctx, shape, outW, outH);
     }
 
-    if (pose?.nearestFrame.detected) {
+    if (showAngles && pose?.nearestFrame.detected) {
       const f = pose.nearestFrame;
       const pills = [
         `内傾 ${f.bodyInclinationDeg}°`,
