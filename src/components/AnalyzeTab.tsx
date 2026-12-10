@@ -2,8 +2,8 @@
  * 「解析（Analyze）」タブコンポーネント。
  *
  * ローカル動画の選択 → トリミング → ブラウザ内 AI 骨格解析 →
- * 追尾ズーム・骨格オーバーレイ・縦型内傾角ゲージ付きスロー再生・全画面表示・動画書き出し・
- * ターン一覧表示までの一連のフローを提供する。
+ * 追尾ズーム・骨格オーバーレイ・縦型内傾角ゲージ付きスロー再生・マークアップ・
+ * 全画面表示・静止画／動画書き出し・ターン一覧表示までの一連のフローを提供する。
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -12,9 +12,18 @@ import type {
   AnalyzedRun,
   CameraViewAngle,
   FrameMetrics,
+  LandmarkPoint,
   TurnSegment,
 } from '../types';
-import { drawSkeletonOnCanvas } from '../lib/motionPhoto';
+import {
+  MARKUP_COLORS,
+  MARKUP_TOOL_OPTIONS,
+  drawAngleDraft,
+  drawMarkupShape,
+  type DrawTool,
+  type StrokeShape,
+} from '../lib/markup';
+import { drawSkeletonOnCanvas } from '../lib/skeletonDraw';
 import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
 import {
   IDENTITY_VIEWPORT,
@@ -31,8 +40,6 @@ interface AnalyzeTabProps {
   videoUrl: string | null;
   /** 共有中の動画ファイル名。 */
   videoFileName: string;
-  /** 分解写真タブと共有する `<video>` 要素の参照（多重デコーダ競合を防ぐ）。 */
-  sharedVideoRef: React.RefObject<HTMLVideoElement | null>;
   /** 動画選択時のコールバック。 */
   onSelectVideo: (file: File) => void;
   /** 現在の解析結果。 */
@@ -41,8 +48,6 @@ interface AnalyzeTabProps {
   runMatchesVideo: boolean;
   /** 解析完了時のコールバック（履歴保存を含む）。 */
   onRunAnalyzed: (run: AnalyzedRun) => void;
-  /** 指定ターン区間で Motion Photo タブへ遷移するコールバック。 */
-  onJumpToMotionPhoto: (startSec: number, endSec: number) => void;
 }
 
 /** スマホでも安全に完走しやすい推奨最大区間長（秒）。 */
@@ -55,19 +60,19 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   isActive,
   videoUrl,
   videoFileName,
-  sharedVideoRef,
   onSelectVideo,
   currentRun,
   runMatchesVideo,
   onRunAnalyzed,
-  onJumpToMotionPhoto,
 }) => {
-  const videoRef = sharedVideoRef;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const isBusyRef = useRef(false);
 
   const [durationSec, setDurationSec] = useState(0);
   const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
@@ -81,6 +86,14 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [targetPoint, setTargetPoint] = useState<{ x: number; y: number } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+
+  const [showMarkupBar, setShowMarkupBar] = useState(false);
+  const [drawTool, setDrawTool] = useState<DrawTool>('none');
+  const [drawColor, setDrawColor] = useState<string>(MARKUP_COLORS[0]);
+  const [shapes, setShapes] = useState<StrokeShape[]>([]);
+  const [draftShape, setDraftShape] = useState<StrokeShape | null>(null);
+  const [angleBuffer, setAngleBuffer] = useState<Array<{ x: number; y: number }>>([]);
+  const [markupCanvasTick, setMarkupCanvasTick] = useState(0);
 
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(15);
@@ -97,8 +110,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const isAnyFullscreen = isFullscreen || isPseudoFullscreen;
+  isBusyRef.current = isAnalyzing || isExporting;
 
   // 動画切り替え時に実行中の解析・書き出しを安全に中断し状態を初期化する
+  // `<video key={videoUrl} src={videoUrl} />` が新規マウントされるため、ここでは load() を重複呼び出ししない
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -113,13 +128,56 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setCurrentTimeSec(0);
     setIsPlaying(false);
     setTargetPoint(null);
+    setShapes([]);
+    setDraftShape(null);
+    setAngleBuffer([]);
+    setDrawTool('none');
     setErrorMsg(null);
-    if (videoRef.current && videoUrl) {
-      videoRef.current.pause();
-      videoRef.current.currentTime = 0;
-      videoRef.current.load();
+  }, [videoUrl]);
+
+  // ツールを操作モードへ戻した際は未確定の角度点入力を破棄する
+  useEffect(() => {
+    if (drawTool === 'none') {
+      setDraftShape(null);
+      setAngleBuffer([]);
     }
-  }, [videoUrl, videoRef]);
+  }, [drawTool]);
+
+  // マークアップ用 Canvas のリサイズ監視（ウィンドウリサイズ・全画面切替・ゲージ開閉に対応）
+  useEffect(() => {
+    const canvas = markupCanvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      setMarkupCanvasTick((n) => n + 1);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [videoUrl]);
+
+  // マークアップ図形と入力中プレビューを Canvas へ描画する
+  useEffect(() => {
+    const canvas = markupCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+
+    ctx.clearRect(0, 0, w, h);
+    const allShapes = draftShape ? [...shapes, draftShape] : shapes;
+    for (const shape of allShapes) {
+      drawMarkupShape(ctx, shape, w, h);
+    }
+    drawAngleDraft(ctx, angleBuffer, drawColor, w, h);
+  }, [shapes, draftShape, angleBuffer, drawColor, videoAspect, isActive, isAnyFullscreen, showGauge, markupCanvasTick]);
 
   // ブラウザの Fullscreen API 状態変化と Esc 終了を React 状態へ同期する
   useEffect(() => {
@@ -253,7 +311,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   /** 等倍表示中の動画タップで、解析対象スキーヤーの初期ロックオン位置を指定する。 */
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isAnalyzing || isExporting) return;
+    if (isAnalyzing || isExporting || drawTool !== 'none') return;
     if (centerTrack && trackingCamera.length > 0) return;
     const el = viewportRef.current;
     if (!el) return;
@@ -262,6 +320,148 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     setTargetPoint({ x, y });
+  };
+
+  const handleToggleMarkupBar = () => {
+    setShowMarkupBar((prev) => {
+      const next = !prev;
+      if (!next) {
+        setDrawTool('none');
+      }
+      return next;
+    });
+  };
+
+  const toNormalizedMarkupPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  };
+
+  const handleMarkupPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drawTool === 'none') return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pt = toNormalizedMarkupPoint(e);
+
+    if (drawTool === 'angle') {
+      const next = [...angleBuffer, pt];
+      if (next.length >= 3) {
+        setShapes((prev) => [
+          ...prev,
+          { tool: 'angle', color: drawColor, points: next.slice(0, 3) },
+        ]);
+        setAngleBuffer([]);
+      } else {
+        setAngleBuffer(next);
+      }
+      return;
+    }
+
+    setDraftShape({ tool: drawTool, color: drawColor, points: [pt] });
+  };
+
+  const handleMarkupPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!draftShape) return;
+    const pt = toNormalizedMarkupPoint(e);
+    if (draftShape.tool === 'pen') {
+      setDraftShape({ ...draftShape, points: [...draftShape.points, pt] });
+    } else if (draftShape.tool === 'line') {
+      setDraftShape({ ...draftShape, points: [draftShape.points[0], pt] });
+    }
+  };
+
+  const handleMarkupPointerUp = () => {
+    if (!draftShape) return;
+    if (draftShape.points.length >= 2) {
+      setShapes((prev) => [...prev, draftShape]);
+    }
+    setDraftShape(null);
+  };
+
+  /** 現在の表示フレーム（追尾ズーム・骨格・マークアップ・角度 HUD 込み）を PNG 画像として保存する。 */
+  const handleSaveSnapshot = () => {
+    const v = videoRef.current;
+    if (!v || v.videoWidth === 0 || isAnalyzing || isExporting) return;
+
+    const origW = v.videoWidth;
+    const origH = v.videoHeight;
+    const out = document.createElement('canvas');
+    out.width = origW;
+    out.height = origH;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+
+    const vp = activeViewport;
+    ctx.drawImage(
+      v,
+      vp.cropX * origW,
+      vp.cropY * origH,
+      vp.cropW * origW,
+      vp.cropH * origH,
+      0,
+      0,
+      origW,
+      origH,
+    );
+
+    if (showSkeleton && interpolatedPose) {
+      const projected: LandmarkPoint[] = interpolatedPose.landmarks.map((pt) => ({
+        x: (pt.x - vp.cropX) / vp.cropW,
+        y: (pt.y - vp.cropY) / vp.cropH,
+        z: pt.z,
+        visibility: pt.visibility,
+      }));
+      drawSkeletonOnCanvas(ctx, projected, origW, origH, 0, 0.92, 1);
+    }
+
+    for (const shape of shapes) {
+      drawMarkupShape(ctx, shape, origW, origH);
+    }
+
+    if (activeFrame?.detected) {
+      const pills = [
+        `内傾 ${activeFrame.bodyInclinationDeg}°`,
+        `外向傾 ${activeFrame.angulationDeg}°`,
+        `膝 ${activeFrame.kneeFlexionDeg}°`,
+      ];
+      ctx.save();
+      const fontSize = Math.max(14, Math.round(origW / 54));
+      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      let curX = 14;
+      const pillY = 14;
+      const pillH = fontSize + 10;
+      for (const text of pills) {
+        const tw = ctx.measureText(text).width + 14;
+        ctx.fillStyle = 'rgba(11, 18, 32, 0.78)';
+        ctx.fillRect(curX, pillY, tw, pillH);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(text, curX + 7, pillY + fontSize + 2);
+        curX += tw + 6;
+      }
+      ctx.restore();
+    }
+
+    const baseName = (videoFileName || 'ski-run').replace(/\.[^/.]+$/, '');
+    const fileName = `${baseName}_${currentTimeSec.toFixed(1)}s.png`;
+    if (typeof out.toBlob === 'function') {
+      out.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }, 'image/png');
+    } else {
+      const link = document.createElement('a');
+      link.href = out.toDataURL('image/png');
+      link.download = fileName;
+      link.click();
+    }
   };
 
   const handleRunAnalysis = async () => {
@@ -344,6 +544,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         trackingCamera,
         centerTrack,
         showSkeleton,
+        markupShapes: shapes,
         onProgress: (percent, message) => {
           if (!controller.signal.aborted) {
             setExportProgress({ percent, message });
@@ -567,6 +768,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         preload="auto"
                         onLoadedMetadata={handleLoadedMetadata}
                         onTimeUpdate={(e) => {
+                          // 解析・書き出し中の高速シーク時は UI 再描画ストームを防ぐ
+                          if (isBusyRef.current) return;
                           const v = e.currentTarget;
                           if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
                             v.pause();
@@ -577,13 +780,24 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                           }
                           setCurrentTimeSec(v.currentTime);
                         }}
-                        onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
+                        onSeeked={(e) => {
+                          if (isBusyRef.current) return;
+                          setCurrentTimeSec(e.currentTarget.currentTime);
+                        }}
                         onPlay={() => setIsPlaying(true)}
                         onPause={() => setIsPlaying(false)}
                         onEnded={() => setIsPlaying(false)}
                       />
                       <canvas ref={overlayCanvasRef} />
                     </div>
+
+                    <canvas
+                      ref={markupCanvasRef}
+                      className={drawTool !== 'none' ? 'interactive' : ''}
+                      onPointerDown={handleMarkupPointerDown}
+                      onPointerMove={handleMarkupPointerMove}
+                      onPointerUp={handleMarkupPointerUp}
+                    />
 
                     {targetPoint && !(centerTrack && trackingCamera.length > 0) && (
                       <div
@@ -712,6 +926,14 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       内傾角ゲージ
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className={`btn btn-chip ${showMarkupBar ? 'active' : ''}`}
+                    aria-expanded={showMarkupBar}
+                    onClick={handleToggleMarkupBar}
+                  >
+                    マークアップ
+                  </button>
                   <label className="row muted" style={{ cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -733,6 +955,27 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       {rate}x
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={busy}
+                    onClick={handleSaveSnapshot}
+                    aria-label="現在のフレームを画像保存"
+                    title="現在のフレームを画像保存（PNG）"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z" />
+                      <circle cx="12" cy="13" r="3.5" />
+                    </svg>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-icon"
@@ -796,6 +1039,52 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   </button>
                 </div>
               </div>
+
+              {showMarkupBar && (
+                <div className="markup-bar" role="toolbar" aria-label="解析タブのマークアップバー">
+                  <span className="muted">描画:</span>
+                  {MARKUP_TOOL_OPTIONS.map(([tool, label]) => (
+                    <button
+                      key={tool}
+                      type="button"
+                      className={`btn btn-chip ${drawTool === tool ? 'active' : ''}`}
+                      onClick={() => setDrawTool(tool)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {MARKUP_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`markup-color-dot ${drawColor === c ? 'active' : ''}`}
+                      aria-label={`描画色 ${c}`}
+                      onClick={() => setDrawColor(c)}
+                      style={{ background: c }}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={shapes.length === 0}
+                    onClick={() => setShapes((prev) => prev.slice(0, -1))}
+                  >
+                    戻す
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={shapes.length === 0}
+                    onClick={() => {
+                      setShapes([]);
+                      setDraftShape(null);
+                      setAngleBuffer([]);
+                    }}
+                  >
+                    全消去
+                  </button>
+                </div>
+              )}
             </div>
 
             {isExporting && exportProgress && (
@@ -1011,14 +1300,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         onClick={() => seekTo(turn.peakSec)}
                       >
                         ピークを見る
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={!runMatchesVideo}
-                        onClick={() => onJumpToMotionPhoto(turn.startSec, turn.endSec)}
-                      >
-                        分解写真
                       </button>
                     </div>
                   </div>

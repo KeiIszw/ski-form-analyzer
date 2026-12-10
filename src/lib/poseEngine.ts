@@ -1,24 +1,20 @@
 /**
- * DEIMv2-N (COCO) + ViTPose-Base / RTMPose-M Body7 によるブラウザ内 2段階（Top-Down）骨格解析エンジン。
+ * DEIMv2-N (COCO) + RTMPose-M Body7 / ViTPose-Base によるブラウザ内 2段階（Top-Down）骨格解析エンジン。
  *
- * 動画をサーバーへ送信せず、クライアントのオフスクリーン Canvas と
- * ONNX Runtime Web（WebGPU 優先、非対応環境・量子化モデルは WASM）で解析を完結する。
+ * 推論本体を専用 Web Worker（`poseWorker.ts`）へ完全オフロードすることで、
+ * 動画変更後の再解析や長尺クリップ解析中でもブラウザのメイン UI スレッドが一切ブロックされないようにする。
  *
  * パイプライン構成（実スキー動画ベンチマークに基づき選定）:
  *   1. 第1段（DEIMv2-N COCO 640×640）:
  *      前フレーム枠（または初期タップ位置）の周辺を元解像度から追尾 ROI トリミングして検出し、
  *      未検出時のみ全画面探索へ自動フォールバックする。
  *   2. 第2段（元動画ネイティブ解像度から 192×256 クロップ）:
- *      - `full`（既定・最高精度）: ViTPose-Base (UINT8)。全身黒ウェアや 50°超の深い内傾・
- *        横向き姿勢でもグローバル注意機構により左右脚と体幹を安定推定する。
- *      - `lite`（高速・足先付き）: RTMPose-M Body7-Halpe26 (FP32)。WebGPU 対応で高速に動作し、
- *        かかと・つま先を含む 26 関節を出力する。
- *   3. メモリ対策: 作業用 Canvas と Float32Array 入力バッファを使い回し、ONNX Tensor は毎フレーム dispose する。
- *
- * なお Motion Photo の人物切り抜きマスク生成のみ、従来の MediaPipe Pose Landmarker を補助利用する。
+ *      - `lite`（高速・推奨）: RTMPose-M Body7-Halpe26 (FP32)。かかと・つま先を含む 26 関節を出力。
+ *      - `full`（高精度）: ViTPose-Base (UINT8)。深い内傾や黒ウェアでも左右脚と体幹を安定推定。
+ *   3. メモリ・デコーダ対策:
+ *      画面上の既存 `<video>` をそのまま再利用し、各フレームは `ImageBitmap` でゼロコピー転送後即解放する。
  */
 
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import * as ort from 'onnxruntime-web';
 import type { AnalysisSettings, AnalyzedRun, FrameMetrics, LandmarkPoint } from '../types';
 import {
@@ -43,19 +39,10 @@ import {
   type DetectedBox,
   type PixelRect,
 } from './topDownPose';
+import type { PoseModelKind, PoseWorkerRequest, PoseWorkerResponse } from './poseWorker';
 
-/** ONNX Runtime Web の WASM/JSEP ランタイム配信元（package.json の onnxruntime-web バージョンと一致させる）。 */
+/** ONNX Runtime Web の WASM ランタイム配信元（package.json の onnxruntime-web バージョンと一致させる）。 */
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-
-/** MediaPipe WASM ランタイム配信元（Motion Photo のセグメンテーション切り抜き補助用）。 */
-const MEDIAPIPE_WASM_CDN =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm';
-
-/** Google 公式ストレージの Pose Landmarker モデル URL（Motion Photo 切り抜き専用）。 */
-const MEDIAPIPE_MODEL_URLS: Record<'lite' | 'full', string> = {
-  lite: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
-  full: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
-};
 
 /** 第1段 人物検出モデル（DEIMv2-N COCO 640×640）の公開相対パス。 */
 const DEIMV2_MODEL_PATH = 'models/deimv2-n-coco-640.onnx';
@@ -63,10 +50,8 @@ const DEIMV2_MODEL_PATH = 'models/deimv2-n-coco-640.onnx';
 /** 第2段 骨格推定モデルの種別とメタデータ。 */
 interface PoseModelSpec {
   path: string;
-  kind: 'vitpose' | 'rtmpose-simcc';
+  kind: PoseModelKind;
   label: string;
-  /** UINT8 量子化モデルは WebGPU だと GPU<->CPU 転送が頻発して遅くなるため WASM 固定にする。 */
-  preferWebGpu: boolean;
 }
 
 /** モード別の第2段骨格推定モデル定義。 */
@@ -75,67 +60,16 @@ const POSE_MODEL_SPECS: Record<'lite' | 'full', PoseModelSpec> = {
     path: 'models/rtmpose-m-halpe26-256x192.onnx',
     kind: 'rtmpose-simcc',
     label: '高速モデル',
-    // 動的バッチの SimCC グラフは macOS WebGPU で不安定になり得るため WASM で安定・高速実行する
-    preferWebGpu: false,
   },
   full: {
     path: 'models/vitpose-base-u8-256x192.onnx',
     kind: 'vitpose',
     label: '高精度モデル',
-    preferWebGpu: false,
   },
 };
 
 /** 雪煙やモーションブラーで一時的に人物検出が途切れた際、直前枠を維持して骨格推定を粘る最大フレーム数。 */
 const MAX_MISSED_DETECTION_HOLD = 3;
-
-/** 初期化済み ONNX セッション一式と実行プロバイダ種別。 */
-interface TopDownRuntime {
-  detector: ort.InferenceSession;
-  pose: ort.InferenceSession;
-  poseKind: 'vitpose' | 'rtmpose-simcc';
-  detectorProvider: 'webgpu' | 'wasm';
-  poseProvider: 'webgpu' | 'wasm';
-}
-
-/** 共有検出器キャッシュ（full/lite 間で DEIMv2-N セッションを再利用する）。 */
-const detectorSessionCache = new Map<
-  string,
-  Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }>
->();
-
-/** 第2段骨格モデルキャッシュ。 */
-const poseSessionCache = new Map<
-  string,
-  Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }>
->();
-
-/** ロード済み MediaPipe PoseLandmarker キャッシュ（Motion Photo 補助用）。 */
-const landmarkerCache = new Map<string, Promise<PoseLandmarker>>();
-
-/** ONNX Runtime 環境設定を1度だけ適用したかのフラグ。 */
-let ortConfigured = false;
-
-/**
- * ONNX Runtime Web の同一セッションへ並行 `run()` が走るのを防ぐ直列化キュー。
- * 動画変更や再解析が直前の推論終了と重なっても WASM/WebGPU 側がデッドロックしないようにする。
- */
-let ortRunTail: Promise<void> = Promise.resolve();
-
-/** ONNX 推論ブロックを直列実行する。 */
-async function withOrtLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = ortRunTail;
-  let release!: () => void;
-  ortRunTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
-}
 
 /** 解析進捗の通知ペイロード。 */
 export interface AnalysisProgress {
@@ -147,154 +81,254 @@ export interface AnalysisProgress {
   message: string;
 }
 
-/** 1フレームの Top-Down 骨格推定結果。 */
-export interface SingleFramePoseResult {
+/** 1フレームの Top-Down 推論結果。 */
+interface FrameInferenceOutput {
   landmarks: LandmarkPoint[] | null;
-  box: DetectedBox | null;
+  activeBox: DetectedBox | null;
+  detectedThisFrame: boolean;
 }
 
-/**
- * ONNX Runtime Web の WASM パスとスレッド数を現在のブラウザ環境に合わせて構成する。
- *
- * COOP/COEP ヘッダーが無効な環境（crossOriginIsolated=false）では SharedArrayBuffer が使えないため、
- * numThreads=1 を明示して不要な Worker 初期化エラーを防ぐ。
- */
-function configureOrtEnvironment(): void {
-  if (ortConfigured) return;
-  ort.env.wasm.wasmPaths = ORT_WASM_CDN;
-  const isolated = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
-  ort.env.wasm.numThreads = isolated
-    ? Math.min(4, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2)
-    : 1;
-  ortConfigured = true;
-}
-
-/** アプリの BASE_URL を考慮して静的アセットの URL を解決する。 */
-function resolveAssetUrl(relativePath: string): string {
+/** アプリの BASE_URL と現在オリジンからモデル静的アセットの絶対 URL を解決する。 */
+function resolveAbsoluteAssetUrl(relativePath: string): string {
   const base = import.meta.env.BASE_URL || '/';
-  return `${base.endsWith('/') ? base : `${base}/`}${relativePath}`;
+  const joined = `${base.endsWith('/') ? base : `${base}/`}${relativePath}`;
+  if (typeof window !== 'undefined' && window.location?.href) {
+    return new URL(joined, window.location.href).href;
+  }
+  return joined;
+}
+
+/** Worker + OffscreenCanvas + createImageBitmap による完全非ブロッキング推論が利用可能か判定する。 */
+function supportsWorkerInference(): boolean {
+  return (
+    typeof Worker !== 'undefined' &&
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof createImageBitmap === 'function'
+  );
 }
 
 /**
- * ONNX モデルを取得し、WebGPU 優先・WASM フォールバックで InferenceSession を生成する。
+ * 推論専用 Web Worker へのリクエスト／タイムアウト／異常時リセットを管理するクライアント。
  */
-async function createOrtSessionWithFallback(
-  modelUrl: string,
-  preferWebGpu: boolean,
-): Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> {
-  configureOrtEnvironment();
-
-  const res = await fetch(modelUrl);
-  if (!res.ok) {
-    throw new Error(`ONNX モデルの読み込みに失敗しました (${res.status}): ${modelUrl}`);
-  }
-  const buffer = new Uint8Array(await res.arrayBuffer());
-
-  const hasWebGpu =
-    preferWebGpu && typeof navigator !== 'undefined' && 'gpu' in navigator;
-
-  if (hasWebGpu) {
-    let webgpuTimer: number | undefined;
-    try {
-      const timeout = new Promise<never>((_, reject) => {
-        webgpuTimer = window.setTimeout(
-          () => reject(new Error('WebGPU 初期化タイムアウト')),
-          12000,
-        );
-      });
-      const session = await Promise.race([
-        ort.InferenceSession.create(buffer, {
-          executionProviders: ['webgpu', 'wasm'],
-          graphOptimizationLevel: 'all',
-        }),
-        timeout,
-      ]);
-      return { session, provider: 'webgpu' };
-    } catch {
-      // 一部 GPU ドライバや Safari 環境では WebGPU 初期化が失敗・遅延するため WASM へフォールバックする
-    } finally {
-      if (webgpuTimer !== undefined) {
-        window.clearTimeout(webgpuTimer);
-      }
+class PoseWorkerClient {
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    {
+      resolve: (res: PoseWorkerResponse) => void;
+      reject: (err: Error) => void;
     }
+  >();
+
+  private ensureWorker(): Worker {
+    if (this.worker) return this.worker;
+    const worker = new Worker(new URL('./poseWorker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = (ev: MessageEvent<PoseWorkerResponse>) => {
+      const msg = ev.data;
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      if (msg.type === 'error') {
+        entry.reject(new Error(msg.message));
+      } else {
+        entry.resolve(msg);
+      }
+    };
+    worker.onerror = (ev) => {
+      const err = new Error(ev.message || 'AI 解析 Worker で予期しないエラーが発生しました。');
+      this.resetWithError(err);
+    };
+    this.worker = worker;
+    return worker;
   }
 
-  const session = await ort.InferenceSession.create(buffer, {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
+  /** Worker が応答不能・クラッシュした際に破棄して次回リクエストで再生成できるようにする。 */
+  private resetWithError(err: Error): void {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // 終了エラーは無視
+      }
+      this.worker = null;
+    }
+    for (const entry of this.pending.values()) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private send(
+    req: PoseWorkerRequest,
+    transfer: Transferable[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<PoseWorkerResponse> {
+    if (signal?.aborted) {
+      for (const item of transfer) {
+        if ('close' in item && typeof (item as ImageBitmap).close === 'function') {
+          (item as ImageBitmap).close();
+        }
+      }
+      return Promise.reject(new DOMException('解析がキャンセルされました。', 'AbortError'));
+    }
+
+    const worker = this.ensureWorker();
+    return new Promise<PoseWorkerResponse>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        window.clearTimeout(timerId);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const finishResolve = (res: PoseWorkerResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onAbort = () => {
+        this.pending.delete(req.id);
+        finishReject(new DOMException('解析がキャンセルされました。', 'AbortError'));
+      };
+
+      const timerId = window.setTimeout(() => {
+        this.pending.delete(req.id);
+        // 単一リクエストが長時間応答しない場合のみ Worker を再起動して固着を防ぐ
+        this.resetWithError(new Error('AI モデルの推論がタイムアウトしました。'));
+        finishReject(new Error('AI モデルの推論がタイムアウトしました。'));
+      }, timeoutMs);
+
+      this.pending.set(req.id, { resolve: finishResolve, reject: finishReject });
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        worker.postMessage(req, transfer);
+      } catch (err) {
+        this.pending.delete(req.id);
+        finishReject(err instanceof Error ? err : new Error('Worker へのフレーム転送に失敗しました。'));
+      }
+    });
+  }
+
+  async init(
+    detectorUrl: string,
+    poseUrl: string,
+    poseKind: PoseModelKind,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const id = this.nextId++;
+    await this.send({ type: 'init', id, detectorUrl, poseUrl, poseKind }, [], 90_000, signal);
+  }
+
+  async inferFrame(params: {
+    detectorUrl: string;
+    poseUrl: string;
+    poseKind: PoseModelKind;
+    bitmap: ImageBitmap;
+    origWidth: number;
+    origHeight: number;
+    prevBox: DetectedBox | null;
+    missedCount: number;
+    targetHintNorm: { x: number; y: number } | null;
+    signal?: AbortSignal;
+  }): Promise<FrameInferenceOutput> {
+    const id = this.nextId++;
+    const res = await this.send(
+      {
+        type: 'infer',
+        id,
+        detectorUrl: params.detectorUrl,
+        poseUrl: params.poseUrl,
+        poseKind: params.poseKind,
+        bitmap: params.bitmap,
+        origWidth: params.origWidth,
+        origHeight: params.origHeight,
+        prevBox: params.prevBox,
+        missedCount: params.missedCount,
+        targetHintNorm: params.targetHintNorm,
+      },
+      [params.bitmap],
+      30_000,
+      params.signal,
+    );
+    if (res.type !== 'infer-ok') {
+      throw new Error('Worker から予期しない応答を受け取りました。');
+    }
+    return {
+      landmarks: res.landmarks,
+      activeBox: res.activeBox,
+      detectedThisFrame: res.detectedThisFrame,
+    };
+  }
+}
+
+const workerClient = new PoseWorkerClient();
+
+/* --- OffscreenCanvas 非対応ブラウザ向けメインスレッド WASM フォールバック --- */
+
+const fallbackSessionCache = new Map<string, Promise<ort.InferenceSession>>();
+let fallbackOrtConfigured = false;
+let fallbackOrtTail: Promise<void> = Promise.resolve();
+
+async function withFallbackOrtLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = fallbackOrtTail;
+  let release!: () => void;
+  fallbackOrtTail = new Promise<void>((resolve) => {
+    release = resolve;
   });
-  return { session, provider: 'wasm' };
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
-/** 検出器セッションを取得（キャッシュ共有）する。 */
-function getDetectorSession(
-  forceWasm: boolean,
-): Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> {
-  const key = forceWasm ? 'wasm' : 'auto';
-  const cached = detectorSessionCache.get(key);
+function getFallbackSession(modelUrl: string): Promise<ort.InferenceSession> {
+  const cached = fallbackSessionCache.get(modelUrl);
   if (cached) return cached;
-
-  const p = createOrtSessionWithFallback(resolveAssetUrl(DEIMV2_MODEL_PATH), !forceWasm);
-  detectorSessionCache.set(key, p);
-  p.catch(() => detectorSessionCache.delete(key));
+  if (!fallbackOrtConfigured) {
+    ort.env.wasm.wasmPaths = ORT_WASM_CDN;
+    ort.env.wasm.numThreads = 1;
+    fallbackOrtConfigured = true;
+  }
+  const p = (async () => {
+    const res = await fetch(modelUrl);
+    if (!res.ok) {
+      throw new Error(`ONNX モデルの読み込みに失敗しました (${res.status}): ${modelUrl}`);
+    }
+    const buffer = new Uint8Array(await res.arrayBuffer());
+    return ort.InferenceSession.create(buffer, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    });
+  })();
+  fallbackSessionCache.set(modelUrl, p);
+  p.catch(() => fallbackSessionCache.delete(modelUrl));
   return p;
 }
 
-/** 指定バリアントの骨格モデルセッションを取得（キャッシュ）する。 */
-function getPoseSession(
-  variant: 'lite' | 'full',
-  forceWasm: boolean,
-): Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> {
-  const spec = POSE_MODEL_SPECS[variant];
-  const useWebGpu = !forceWasm && spec.preferWebGpu;
-  const key = `${variant}:${useWebGpu ? 'auto' : 'wasm'}`;
-  const cached = poseSessionCache.get(key);
-  if (cached) return cached;
-
-  const p = createOrtSessionWithFallback(resolveAssetUrl(spec.path), useWebGpu);
-  poseSessionCache.set(key, p);
-  p.catch(() => poseSessionCache.delete(key));
-  return p;
-}
-
-/**
- * 指定バリアントの検出器＋骨格推定器ランタイムを取得する。
- */
-async function getTopDownRuntime(
-  variant: 'lite' | 'full',
-  forceWasm = false,
-): Promise<TopDownRuntime> {
-  const [detRes, poseRes] = await Promise.all([
-    getDetectorSession(forceWasm),
-    getPoseSession(variant, forceWasm),
-  ]);
-  return {
-    detector: detRes.session,
-    pose: poseRes.session,
-    poseKind: POSE_MODEL_SPECS[variant].kind,
-    detectorProvider: detRes.provider,
-    poseProvider: poseRes.provider,
-  };
-}
-
-/**
- * 指定 ROI（または全画面）を `640×640` の `detCanvas` へ描画し、DEIMv2-N (COCO) で人物枠を検出する。
- */
-async function runDeimv2OnRegion(params: {
+async function runFallbackDetectorOnRegion(params: {
   detector: ort.InferenceSession;
-  source: HTMLVideoElement | HTMLCanvasElement;
+  source: HTMLVideoElement;
   roi: PixelRect;
   detCanvas: HTMLCanvasElement;
   detCtx: CanvasRenderingContext2D;
   detBuffer?: Float32Array;
 }): Promise<{ bodies: DetectedBox[]; detBuffer: Float32Array }> {
   const { detector, source, roi, detCanvas, detCtx } = params;
-
   if (detCanvas.width !== DEIMV2_COCO_INPUT_SIZE || detCanvas.height !== DEIMV2_COCO_INPUT_SIZE) {
     detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
     detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
   }
-
   detCtx.drawImage(
     source,
     roi.x,
@@ -336,11 +370,8 @@ async function runDeimv2OnRegion(params: {
   );
 
   try {
-    const results = await withOrtLock(() =>
-      detector.run({
-        [imgInputName]: imgTensor,
-        [sizeInputName]: sizeTensor,
-      }),
+    const results = await withFallbackOrtLock(() =>
+      detector.run({ [imgInputName]: imgTensor, [sizeInputName]: sizeTensor }),
     );
     const labelsTensor = results[labelsOutName];
     const boxesTensor = results[boxesOutName];
@@ -365,12 +396,11 @@ async function runDeimv2OnRegion(params: {
   }
 }
 
-/**
- * 1フレームの描画ソースに対して追尾 ROI DEIMv2 検出 → ネイティブ解像度クロップ → 骨格推定を実行する。
- */
-async function inferTopDownSingleFrame(params: {
-  runtime: TopDownRuntime;
-  source: HTMLVideoElement | HTMLCanvasElement;
+async function inferFrameFallback(params: {
+  detector: ort.InferenceSession;
+  pose: ort.InferenceSession;
+  poseKind: PoseModelKind;
+  source: HTMLVideoElement;
   origWidth: number;
   origHeight: number;
   detCanvas: HTMLCanvasElement;
@@ -378,18 +408,14 @@ async function inferTopDownSingleFrame(params: {
   cropCtx: CanvasRenderingContext2D;
   prevBox: DetectedBox | null;
   missedCount: number;
-  targetHintNorm?: { x: number; y: number } | null;
+  targetHintNorm: { x: number; y: number } | null;
   detBuffer?: Float32Array;
   poseBuffer?: Float32Array;
-}): Promise<{
-  landmarks: LandmarkPoint[] | null;
-  activeBox: DetectedBox | null;
-  detectedThisFrame: boolean;
-  detBuffer: Float32Array;
-  poseBuffer: Float32Array;
-}> {
+}): Promise<FrameInferenceOutput & { detBuffer: Float32Array; poseBuffer: Float32Array }> {
   const {
-    runtime,
+    detector,
+    pose,
+    poseKind,
     source,
     origWidth,
     origHeight,
@@ -408,13 +434,11 @@ async function inferTopDownSingleFrame(params: {
       ? computeInitialTapRoi(targetHintNorm, origWidth, origHeight)
       : null;
 
-  // 1. 第1段: 追尾 ROI（ある場合）で DEIMv2-N を実行し、未検出時は全画面探索へフォールバックする
   let detBuffer = params.detBuffer;
   let targetBox: DetectedBox | null = null;
-
   if (focusedRoi) {
-    const roiRun = await runDeimv2OnRegion({
-      detector: runtime.detector,
+    const roiRun = await runFallbackDetectorOnRegion({
+      detector,
       source,
       roi: focusedRoi,
       detCanvas,
@@ -430,10 +454,9 @@ async function inferTopDownSingleFrame(params: {
       prevBox ? null : targetHintNorm,
     );
   }
-
   if (!targetBox) {
-    const fullRun = await runDeimv2OnRegion({
-      detector: runtime.detector,
+    const fullRun = await runFallbackDetectorOnRegion({
+      detector,
       source,
       roi: fullRoi,
       detCanvas,
@@ -453,7 +476,6 @@ async function inferTopDownSingleFrame(params: {
   const detectedThisFrame = targetBox !== null;
   const activeBox =
     targetBox ?? (prevBox && missedCount < MAX_MISSED_DETECTION_HOLD ? prevBox : null);
-
   const poseBuffer =
     params.poseBuffer ?? new Float32Array(RTMPOSE_INPUT_WIDTH * RTMPOSE_INPUT_HEIGHT * 3);
 
@@ -467,11 +489,9 @@ async function inferTopDownSingleFrame(params: {
     };
   }
 
-  // 2. 第2段: 元動画のネイティブ解像度から 192×256 クロップを作成し骨格推定を実行する
   const cropSpec = computeRtmposeCropSpec(activeBox, origWidth, origHeight);
   cropCtx.fillStyle = '#000000';
   cropCtx.fillRect(0, 0, RTMPOSE_INPUT_WIDTH, RTMPOSE_INPUT_HEIGHT);
-
   if (cropSpec.srcRect.width > 0 && cropSpec.srcRect.height > 0) {
     cropCtx.drawImage(
       source,
@@ -494,7 +514,7 @@ async function inferTopDownSingleFrame(params: {
     poseBuffer,
   );
 
-  const poseInputName = runtime.pose.inputNames[0] ?? 'input';
+  const poseInputName = pose.inputNames[0] ?? 'input';
   const poseTensor = new ort.Tensor('float32', poseBuffer, [
     1,
     3,
@@ -504,39 +524,33 @@ async function inferTopDownSingleFrame(params: {
 
   let landmarks: LandmarkPoint[] | null = null;
   try {
-    const poseResults = await withOrtLock(() =>
-      runtime.pose.run({ [poseInputName]: poseTensor }),
-    );
-    if (runtime.poseKind === 'vitpose') {
-      const hmName = runtime.pose.outputNames[0] ?? 'heatmaps';
+    const poseResults = await withFallbackOrtLock(() => pose.run({ [poseInputName]: poseTensor }));
+    if (poseKind === 'vitpose') {
+      const hmName = pose.outputNames[0] ?? 'heatmaps';
       const hmTensor = poseResults[hmName];
       try {
-        const numKp = Number(hmTensor.dims[1] ?? 17);
-        const hmH = Number(hmTensor.dims[2] ?? 64);
-        const hmW = Number(hmTensor.dims[3] ?? 48);
         landmarks = decodeVitPoseHeatmapsToLandmarks33(
           hmTensor.data as Float32Array,
           cropSpec,
           origWidth,
           origHeight,
-          numKp,
-          hmW,
-          hmH,
+          Number(hmTensor.dims[1] ?? 17),
+          Number(hmTensor.dims[3] ?? 48),
+          Number(hmTensor.dims[2] ?? 64),
         );
       } finally {
         hmTensor.dispose();
       }
     } else {
-      const sxName = runtime.pose.outputNames[0] ?? 'simcc_x';
-      const syName = runtime.pose.outputNames[1] ?? 'simcc_y';
+      const sxName = pose.outputNames[0] ?? 'simcc_x';
+      const syName = pose.outputNames[1] ?? 'simcc_y';
       const sxTensor = poseResults[sxName];
       const syTensor = poseResults[syName];
       try {
-        const numKp = Number(sxTensor.dims[1] ?? 26);
         landmarks = decodeRtmposeSimccToLandmarks33(
           sxTensor.data as Float32Array,
           syTensor.data as Float32Array,
-          numKp,
+          Number(sxTensor.dims[1] ?? 26),
           cropSpec,
           origWidth,
           origHeight,
@@ -560,120 +574,10 @@ async function inferTopDownSingleFrame(params: {
 }
 
 /**
- * Motion Photo 等の単発フレーム向けに 2段階骨格推定を実行するヘルパー。
- */
-export async function detectSkierPoseOnCanvas(
-  source: HTMLCanvasElement,
-  variant: 'lite' | 'full' = 'lite',
-  prevBox: DetectedBox | null = null,
-): Promise<SingleFramePoseResult> {
-  let runtime = await getTopDownRuntime(variant, false);
-  const origWidth = source.width || 640;
-  const origHeight = source.height || 360;
-
-  const detCanvas = document.createElement('canvas');
-  detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
-  detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
-  const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
-
-  const cropCanvas = document.createElement('canvas');
-  cropCanvas.width = RTMPOSE_INPUT_WIDTH;
-  cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
-  const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-
-  if (!detCtx || !cropCtx) {
-    return { landmarks: null, box: null };
-  }
-
-  try {
-    const out = await inferTopDownSingleFrame({
-      runtime,
-      source,
-      origWidth,
-      origHeight,
-      detCanvas,
-      detCtx,
-      cropCtx,
-      prevBox,
-      missedCount: 0,
-    });
-    return { landmarks: out.landmarks, box: out.activeBox };
-  } catch (err) {
-    if (runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu') {
-      runtime = await getTopDownRuntime(variant, true);
-      const out = await inferTopDownSingleFrame({
-        runtime,
-        source,
-        origWidth,
-        origHeight,
-        detCanvas,
-        detCtx,
-        cropCtx,
-        prevBox,
-        missedCount: 0,
-      });
-      return { landmarks: out.landmarks, box: out.activeBox };
-    }
-    throw err;
-  }
-}
-
-/**
- * Motion Photo 用の人物セグメンテーションマスク取得専用 MediaPipe PoseLandmarker を返す。
- */
-export async function getPoseLandmarker(
-  variant: 'lite' | 'full',
-  withSegmentation = false,
-): Promise<PoseLandmarker> {
-  const cacheKey = `${variant}:${withSegmentation ? 'seg' : 'pose'}`;
-  const cached = landmarkerCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
-  const loaderPromise = (async () => {
-    const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_CDN);
-    try {
-      return await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: MEDIAPIPE_MODEL_URLS[variant],
-          delegate: 'GPU',
-        },
-        runningMode: 'IMAGE',
-        numPoses: 1,
-        minPoseDetectionConfidence: 0.45,
-        minPosePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
-        outputSegmentationMasks: withSegmentation,
-      });
-    } catch {
-      return await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: MEDIAPIPE_MODEL_URLS[variant],
-          delegate: 'CPU',
-        },
-        runningMode: 'IMAGE',
-        numPoses: 1,
-        minPoseDetectionConfidence: 0.45,
-        minPosePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
-        outputSegmentationMasks: withSegmentation,
-      });
-    }
-  })();
-
-  landmarkerCache.set(cacheKey, loaderPromise);
-  loaderPromise.catch(() => {
-    landmarkerCache.delete(cacheKey);
-  });
-  return loaderPromise;
-}
-
-/**
- * `<video>` 要素を指定時刻へシークし、デコード済みフレームが Canvas へ確実に転送できる状態まで待つ。
+ * `<video>` 要素を指定時刻へシークし、デコード済みフレームが描画可能な状態まで待つ。
  *
  * Safari / Chrome では `seeked` 直後に GPU 側のフレーム差し替えが1フレーム遅れる場合があるため、
- * 2回の `requestAnimationFrame`（`seeked` 後に描画フレームが確定するまで）を挟む。
+ * 2回の `requestAnimationFrame` を挟んでフレーム確定を待つ。
  */
 export async function seekVideoTo(
   video: HTMLVideoElement,
@@ -684,7 +588,8 @@ export async function seekVideoTo(
     throw new DOMException('解析がキャンセルされました。', 'AbortError');
   }
 
-  const maxTime = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.02) : timeSec;
+  const maxTime =
+    Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.02) : timeSec;
   const clamped = Math.max(0, Math.min(timeSec, maxTime));
   if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
@@ -709,7 +614,6 @@ export async function seekVideoTo(
     }, 5000);
 
     const onSeeked = () => {
-      // 2フレーム待機してデコード済みピクセルが Canvas drawImage に反映されるのを待つ
       requestAnimationFrame(() => {
         requestAnimationFrame(() => finish());
       });
@@ -734,11 +638,47 @@ export async function seekVideoTo(
   });
 }
 
+/** 既存 `<video>` 要素のデコード準備（readyState >= 2）が完了するまで短時間待機する。 */
+async function waitVideoReady(
+  video: HTMLVideoElement,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (video.readyState >= 2 && video.videoWidth > 0) return true;
+  if (signal?.aborted) {
+    throw new DOMException('解析がキャンセルされました。', 'AbortError');
+  }
+  return new Promise<boolean>((resolve, reject) => {
+    let settled = false;
+    const finish = (ok: boolean, err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(ok);
+    };
+    const timer = window.setTimeout(
+      () => finish(video.readyState >= 2 && video.videoWidth > 0),
+      timeoutMs,
+    );
+    const onReady = () => {
+      if (video.readyState >= 2 && video.videoWidth > 0) finish(true);
+    };
+    const onAbort = () => finish(false, new DOMException('解析がキャンセルされました。', 'AbortError'));
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('canplay', onReady);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('canplay', onReady);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * 解析専用の非表示 `<video>` 要素を DOM へ一時接続して確実にデコード可能な状態（readyState >= 2）まで待つ。
- *
- * Safari / モバイルブラウザでは DOM に未接続の `<video>` に `src` を差し替えた際、
- * `loadeddata` が発火せず永久待機になることがあるため、画面外へ一時マウントし `load()` とタイムアウトを明示する。
+ * 解析専用の非表示 `<video>` 要素を DOM へ一時接続してデコード可能になるまで待つ（フォールバック用）。
  */
 export async function loadAnalysisVideoElement(
   videoUrl: string,
@@ -748,7 +688,6 @@ export async function loadAnalysisVideoElement(
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  // Safari / Chrome でフレームデコードが間引かれないよう、画面端の極小・ほぼ透明要素として可視領域に配置する
   video.style.position = 'fixed';
   video.style.right = '0';
   video.style.bottom = '0';
@@ -784,15 +723,11 @@ export async function loadAnalysisVideoElement(
         if (settled) return;
         settled = true;
         cleanup();
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
+        if (err) reject(err);
+        else resolve();
       };
 
       const timeoutId = window.setTimeout(() => {
-        // readyState >= 1 かつ映像サイズが取れていれば継続を試みる
         if (video.readyState >= 1 && video.videoWidth > 0) {
           finish();
         } else {
@@ -805,9 +740,7 @@ export async function loadAnalysisVideoElement(
       }, 15000);
 
       const onReady = () => {
-        if (video.readyState >= 2 && video.videoWidth > 0) {
-          finish();
-        }
+        if (video.readyState >= 2 && video.videoWidth > 0) finish();
       };
       const onError = () => {
         finish(new Error('動画の読み込みに失敗しました。対応形式（MP4/MOV）か確認してください。'));
@@ -828,7 +761,6 @@ export async function loadAnalysisVideoElement(
       video.addEventListener('error', onError, { once: true });
       signal?.addEventListener('abort', onAbort, { once: true });
 
-      // リスナー登録後に src を設定して load() を明示呼び出しする
       video.src = videoUrl;
       video.load();
       onReady();
@@ -844,8 +776,8 @@ export async function loadAnalysisVideoElement(
 /**
  * ローカル動画ファイルに対して区間指定の 2段階骨格解析を実行し、AnalyzedRun を返す。
  *
- * @param existingVideo すでに画面上にマウント済みの `<video>` 要素（渡した場合は複製せず再利用し、
- *   Safari / Chrome で同一 Blob URL に対する多重デコーダ生成による再生フリーズを防ぐ）
+ * @param existingVideo すでに画面上にマウント済みの `<video>` 要素（URL 一致時は複製せず再利用し、
+ *   同一 Blob URL に対する多重デコーダ競合を防ぐ）
  */
 export async function analyzeVideoRange(
   videoUrl: string,
@@ -856,6 +788,9 @@ export async function analyzeVideoRange(
   existingVideo?: HTMLVideoElement | null,
 ): Promise<AnalyzedRun> {
   const spec = POSE_MODEL_SPECS[settings.modelVariant];
+  const detectorUrl = resolveAbsoluteAssetUrl(DEIMV2_MODEL_PATH);
+  const poseUrl = resolveAbsoluteAssetUrl(spec.path);
+  const useWorker = supportsWorkerInference();
 
   onProgress({
     phase: 'loading-model',
@@ -863,7 +798,17 @@ export async function analyzeVideoRange(
     message: `AIモデル（${spec.label}）を読み込み中…`,
   });
 
-  let runtime = await getTopDownRuntime(settings.modelVariant, false);
+  let fallbackSessions: { detector: ort.InferenceSession; pose: ort.InferenceSession } | null = null;
+  if (useWorker) {
+    await workerClient.init(detectorUrl, poseUrl, spec.kind, signal);
+  } else {
+    const [detector, pose] = await Promise.all([
+      getFallbackSession(detectorUrl),
+      getFallbackSession(poseUrl),
+    ]);
+    fallbackSessions = { detector, pose };
+  }
+
   if (signal?.aborted) {
     throw new DOMException('解析がキャンセルされました。', 'AbortError');
   }
@@ -874,10 +819,14 @@ export async function analyzeVideoRange(
     message: '動画フレームをデコード準備中…',
   });
 
-  // 既存 <video> がデコード済みならそのまま再利用して多重デコーダ衝突を回避する
-  const canReuseExisting = Boolean(
-    existingVideo && existingVideo.readyState >= 2 && existingVideo.videoWidth > 0,
+  // 既存 <video> が同一 URL であればデコード完了を待って再利用し、多重デコーダ生成を避ける
+  const existingMatchesUrl = Boolean(
+    existingVideo &&
+      (existingVideo.currentSrc === videoUrl || existingVideo.getAttribute('src') === videoUrl),
   );
+  const canReuseExisting =
+    existingMatchesUrl && existingVideo ? await waitVideoReady(existingVideo, 6000, signal) : false;
+
   let video: HTMLVideoElement;
   let disposeVideo: () => void;
 
@@ -885,7 +834,6 @@ export async function analyzeVideoRange(
     existingVideo.pause();
     video = existingVideo;
     disposeVideo = () => {
-      // 画面表示用 <video> 自体は破棄せず、再生可能な停止状態に保つ
       video.pause();
     };
   } else {
@@ -898,18 +846,24 @@ export async function analyzeVideoRange(
     const origWidth = video.videoWidth || 640;
     const origHeight = video.videoHeight || 360;
 
-    const detCanvas = document.createElement('canvas');
-    detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
-    detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
-    const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+    // フォールバック経路のみメインスレッド作業用 Canvas を確保する
+    let detCanvas: HTMLCanvasElement | null = null;
+    let detCtx: CanvasRenderingContext2D | null = null;
+    let cropCtx: CanvasRenderingContext2D | null = null;
+    if (!useWorker) {
+      detCanvas = document.createElement('canvas');
+      detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
+      detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
+      detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
 
-    const cropCanvas = document.createElement('canvas');
-    cropCanvas.width = RTMPOSE_INPUT_WIDTH;
-    cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
-    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = RTMPOSE_INPUT_WIDTH;
+      cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
+      cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
-    if (!detCtx || !cropCtx) {
-      throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
+      if (!detCtx || !cropCtx) {
+        throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
+      }
     }
 
     const startSec = Math.max(0, settings.startSec);
@@ -939,46 +893,42 @@ export async function analyzeVideoRange(
       // 実際にデコード着地した時刻を記録することで、GOP 境界や 29.97fps 丸めによる骨格ズレを防ぐ
       const actualTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : t;
 
-      let stepOut;
-      try {
-        stepOut = await inferTopDownSingleFrame({
-          runtime,
+      let stepOut: FrameInferenceOutput;
+      if (useWorker) {
+        const bitmap = await createImageBitmap(video);
+        stepOut = await workerClient.inferFrame({
+          detectorUrl,
+          poseUrl,
+          poseKind: spec.kind,
+          bitmap,
+          origWidth,
+          origHeight,
+          prevBox,
+          missedCount,
+          targetHintNorm: settings.initialTargetPoint ?? null,
+          signal,
+        });
+      } else {
+        const fb = await inferFrameFallback({
+          detector: fallbackSessions!.detector,
+          pose: fallbackSessions!.pose,
+          poseKind: spec.kind,
           source: video,
           origWidth,
           origHeight,
-          detCanvas,
-          detCtx,
-          cropCtx,
+          detCanvas: detCanvas!,
+          detCtx: detCtx!,
+          cropCtx: cropCtx!,
           prevBox,
           missedCount,
-          targetHintNorm: settings.initialTargetPoint,
+          targetHintNorm: settings.initialTargetPoint ?? null,
           detBuffer,
           poseBuffer,
         });
-      } catch (err) {
-        if (runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu') {
-          runtime = await getTopDownRuntime(settings.modelVariant, true);
-          stepOut = await inferTopDownSingleFrame({
-            runtime,
-            source: video,
-            origWidth,
-            origHeight,
-            detCanvas,
-            detCtx,
-            cropCtx,
-            prevBox,
-            missedCount,
-            targetHintNorm: settings.initialTargetPoint,
-            detBuffer,
-            poseBuffer,
-          });
-        } else {
-          throw err;
-        }
+        detBuffer = fb.detBuffer;
+        poseBuffer = fb.poseBuffer;
+        stepOut = fb;
       }
-
-      detBuffer = stepOut.detBuffer;
-      poseBuffer = stepOut.poseBuffer;
 
       if (stepOut.detectedThisFrame) {
         prevBox = stepOut.activeBox;
@@ -1012,19 +962,16 @@ export async function analyzeVideoRange(
       frames.push(frameMetric);
 
       const pct = 10 + Math.round(((i + 1) / timestamps.length) * 85);
-      const epTag =
-        runtime.detectorProvider === 'webgpu' || runtime.poseProvider === 'webgpu'
-          ? runtime.poseProvider === 'webgpu'
-            ? 'WebGPU'
-            : 'WebGPU+WASM'
-          : 'WASM';
       onProgress({
         phase: 'analyzing',
         percent: pct,
-        message: `${spec.label} (${epTag}) 解析中 (${i + 1} / ${timestamps.length})`,
+        message: `${spec.label} 解析中 (${i + 1} / ${timestamps.length})`,
       });
 
-      await new Promise<void>((r) => window.setTimeout(r, 0));
+      if (!useWorker) {
+        // フォールバック時のみ UI スレッドへ明示的に制御を返す
+        await new Promise<void>((r) => window.setTimeout(r, 16));
+      }
     }
 
     // 稀にシーク着地時刻が前後した場合でも補間・ターン検出が壊れないよう昇順に整える
@@ -1033,7 +980,7 @@ export async function analyzeVideoRange(
     onProgress({
       phase: 'finalizing',
       percent: 98,
-      message: 'ターン自動検出とコーチングを集計中…',
+      message: 'ターン自動検出を集計中…',
     });
 
     const turns = detectTurns(frames);

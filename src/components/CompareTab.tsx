@@ -3,25 +3,25 @@
  *
  * 2本のスキー動画（例: 自分の過去ランと今回、またはお手本と自分）を並べて
  * 同期ポイント合わせ・スロー再生・コマ送りを行うとともに、
- * 動画実アスペクト比に完全一致した Canvas オーバーレイへ自由線・直線・3点角度計測を描画できる。
+ * 折りたたみ式マークアップバーを開いて動画実アスペクト比に一致した Canvas へ
+ * 自由線・直線・3点角度計測を描画できる。
  */
 
 import React, { useEffect, useRef, useState } from 'react';
-import { computeJointAngleDeg } from '../lib/skiMetrics';
+import {
+  MARKUP_COLORS,
+  MARKUP_TOOL_OPTIONS,
+  drawAngleDraft,
+  drawMarkupShape,
+  type DrawTool,
+  type StrokeShape,
+} from '../lib/markup';
 
 interface CompareTabProps {
   /** タブが現在表示中か（非表示時は自動一時停止・再表示時に Canvas を再計測する）。 */
   isActive: boolean;
   /** 解析タブで読み込み済みの動画 URL（動画Aの初期値として引き継ぐ。破棄は App 側が管理）。 */
   primaryVideoUrl: string | null;
-}
-
-type DrawTool = 'none' | 'pen' | 'line' | 'angle';
-
-interface StrokeShape {
-  tool: 'pen' | 'line' | 'angle';
-  color: string;
-  points: Array<{ x: number; y: number }>;
 }
 
 /** 30fps 動画向けの標準1コマ送り幅（秒）。 */
@@ -31,6 +31,9 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
 
+  // このタブを一度でも開くまでは解析タブの動画 URL を裏で同時デコードしない（動画切替時の競合防止）
+  const [hasActivated, setHasActivated] = useState(isActive);
+
   // このタブ内で独自に選んだ動画のみローカル Blob URL として管理・解放する
   const [localUrlA, setLocalUrlA] = useState<string | null>(null);
   const [localUrlB, setLocalUrlB] = useState<string | null>(null);
@@ -39,24 +42,35 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [isPlaying, setIsPlaying] = useState(false);
 
+  const [showMarkupBar, setShowMarkupBar] = useState(false);
   const [drawTool, setDrawTool] = useState<DrawTool>('none');
-  const [drawColor, setDrawColor] = useState('#38bdf8');
+  const [drawColor, setDrawColor] = useState<string>(MARKUP_COLORS[0]);
   const [shapesA, setShapesA] = useState<StrokeShape[]>([]);
   const [shapesB, setShapesB] = useState<StrokeShape[]>([]);
 
-  const urlA = localUrlA ?? primaryVideoUrl;
+  useEffect(() => {
+    if (isActive) {
+      setHasActivated(true);
+    }
+  }, [isActive]);
+
+  const urlA = localUrlA ?? (hasActivated ? primaryVideoUrl : null);
   const urlB = localUrlB;
 
-  // ローカル生成した Blob URL のメモリリークを防ぐため差し替え・アンマウント時に解放する
+  // ローカル生成した Blob URL のメモリリークを防ぐため差し替え・アンマウント時に遅延解放する
   useEffect(() => {
+    if (!localUrlA) return;
+    const url = localUrlA;
     return () => {
-      if (localUrlA) URL.revokeObjectURL(localUrlA);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
   }, [localUrlA]);
 
   useEffect(() => {
+    if (!localUrlB) return;
+    const url = localUrlB;
     return () => {
-      if (localUrlB) URL.revokeObjectURL(localUrlB);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
   }, [localUrlB]);
 
@@ -81,6 +95,16 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     if (videoARef.current) videoARef.current.playbackRate = playbackRate;
     if (videoBRef.current) videoBRef.current.playbackRate = playbackRate;
   }, [playbackRate]);
+
+  const handleToggleMarkupBar = () => {
+    setShowMarkupBar((prev) => {
+      const next = !prev;
+      if (!next) {
+        setDrawTool('none');
+      }
+      return next;
+    });
+  };
 
   const handleFilePick = (side: 'A' | 'B', file: File) => {
     const nextUrl = URL.createObjectURL(file);
@@ -147,10 +171,10 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     <>
       <div className="card">
         <div className="card-title">
-          <span>2動画の並列同期比較 & マークアップ</span>
+          <span>2動画の並列同期比較</span>
         </div>
 
-        <div className="playback-bar" style={{ marginTop: 0, marginBottom: 10 }}>
+        <div className="playback-bar" style={{ marginTop: 0 }}>
           <div className="playback-transport">
             <button
               type="button"
@@ -213,6 +237,17 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
             </button>
           </div>
 
+          <div className="row">
+            <button
+              type="button"
+              className={`btn btn-chip ${showMarkupBar ? 'active' : ''}`}
+              aria-expanded={showMarkupBar}
+              onClick={handleToggleMarkupBar}
+            >
+              マークアップ
+            </button>
+          </div>
+
           <div className="playback-speed-group" aria-label="再生速度">
             {[0.25, 0.5, 1.0].map((rate) => (
               <button
@@ -227,52 +262,42 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
           </div>
         </div>
 
-        <div className="row">
-          <span className="muted">描画ツール:</span>
-          {(
-            [
-              ['none', '操作'],
-              ['pen', '自由線'],
-              ['line', '直線'],
-              ['angle', '角度(3点)'],
-            ] as const
-          ).map(([tool, label]) => (
+        {showMarkupBar && (
+          <div className="markup-bar" role="toolbar" aria-label="比較タブのマークアップバー">
+            <span className="muted">描画:</span>
+            {MARKUP_TOOL_OPTIONS.map(([tool, label]) => (
+              <button
+                key={tool}
+                type="button"
+                className={`btn btn-chip ${drawTool === tool ? 'active' : ''}`}
+                onClick={() => setDrawTool(tool)}
+              >
+                {label}
+              </button>
+            ))}
+            {MARKUP_COLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                className={`markup-color-dot ${drawColor === c ? 'active' : ''}`}
+                aria-label={`描画色 ${c}`}
+                onClick={() => setDrawColor(c)}
+                style={{ background: c }}
+              />
+            ))}
             <button
-              key={tool}
               type="button"
-              className={`btn btn-chip ${drawTool === tool ? 'active' : ''}`}
-              onClick={() => setDrawTool(tool)}
-            >
-              {label}
-            </button>
-          ))}
-          {['#38bdf8', '#34d399', '#fbbf24', '#fb7185'].map((c) => (
-            <button
-              key={c}
-              type="button"
-              aria-label={`描画色 ${c}`}
-              onClick={() => setDrawColor(c)}
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: '999px',
-                background: c,
-                border: drawColor === c ? '2px solid #fff' : '1px solid rgba(255,255,255,0.25)',
-                cursor: 'pointer',
+              className="btn btn-sm"
+              disabled={shapesA.length === 0 && shapesB.length === 0}
+              onClick={() => {
+                setShapesA([]);
+                setShapesB([]);
               }}
-            />
-          ))}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setShapesA([]);
-              setShapesB([]);
-            }}
-          >
-            描画全消去
-          </button>
-        </div>
+            >
+              描画全消去
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="compare-grid">
@@ -368,6 +393,14 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     setAngleBuffer([]);
   }, [videoUrl]);
 
+  // ツールを操作モードへ戻した際は未確定の角度点入力を破棄する
+  useEffect(() => {
+    if (drawTool === 'none') {
+      setDraftShape(null);
+      setAngleBuffer([]);
+    }
+  }, [drawTool]);
+
   // ウィンドウリサイズやタブ再表示時に Canvas 実サイズを再計測して線ズレを防ぐ
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -400,28 +433,10 @@ const ComparePane: React.FC<ComparePaneProps> = ({
 
     const allShapes = draftShape ? [...shapes, draftShape] : shapes;
     for (const shape of allShapes) {
-      drawShape(ctx, shape, w, h);
+      drawMarkupShape(ctx, shape, w, h);
     }
 
-    // 3点角度計測の入力途中ポイントを表示
-    if (angleBuffer.length > 0) {
-      ctx.save();
-      ctx.strokeStyle = drawColor;
-      ctx.fillStyle = drawColor;
-      ctx.lineWidth = 2.5;
-      if (angleBuffer.length === 2) {
-        ctx.beginPath();
-        ctx.moveTo(angleBuffer[0].x * w, angleBuffer[0].y * h);
-        ctx.lineTo(angleBuffer[1].x * w, angleBuffer[1].y * h);
-        ctx.stroke();
-      }
-      for (const p of angleBuffer) {
-        ctx.beginPath();
-        ctx.arc(p.x * w, p.y * h, 5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
+    drawAngleDraft(ctx, angleBuffer, drawColor, w, h);
   }, [shapes, draftShape, angleBuffer, drawColor, videoAspect, isActive, canvasTick]);
 
   const toNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -483,7 +498,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, out.width, out.height);
     for (const s of shapes) {
-      drawShape(ctx, s, out.width, out.height);
+      drawMarkupShape(ctx, s, out.width, out.height);
     }
     const link = document.createElement('a');
     link.href = out.toDataURL('image/png');
@@ -600,52 +615,3 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     </div>
   );
 };
-
-/** 1つのマークアップ図形（自由線・直線・3点角度）を Canvas へ描画する。 */
-function drawShape(ctx: CanvasRenderingContext2D, shape: StrokeShape, w: number, h: number): void {
-  if (shape.points.length < 2) return;
-  ctx.save();
-  ctx.strokeStyle = shape.color;
-  ctx.fillStyle = shape.color;
-  ctx.lineWidth = Math.max(2.5, w / 220);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-
-  if (shape.tool === 'pen') {
-    ctx.beginPath();
-    ctx.moveTo(shape.points[0].x * w, shape.points[0].y * h);
-    for (let i = 1; i < shape.points.length; i += 1) {
-      ctx.lineTo(shape.points[i].x * w, shape.points[i].y * h);
-    }
-    ctx.stroke();
-  } else if (shape.tool === 'line') {
-    const [a, b] = shape.points;
-    ctx.beginPath();
-    ctx.moveTo(a.x * w, a.y * h);
-    ctx.lineTo(b.x * w, b.y * h);
-    ctx.stroke();
-  } else if (shape.tool === 'angle' && shape.points.length >= 3) {
-    const [a, b, c] = shape.points;
-    ctx.beginPath();
-    ctx.moveTo(a.x * w, a.y * h);
-    ctx.lineTo(b.x * w, b.y * h);
-    ctx.lineTo(c.x * w, c.y * h);
-    ctx.stroke();
-
-    const deg = computeJointAngleDeg(
-      { x: a.x * w, y: a.y * h },
-      { x: b.x * w, y: b.y * h },
-      { x: c.x * w, y: c.y * h },
-    );
-    ctx.font = `700 ${Math.max(13, Math.round(w / 32))}px sans-serif`;
-    ctx.fillStyle = '#0b1220';
-    const text = `${deg.toFixed(1)}°`;
-    const tx = b.x * w + 8;
-    const ty = b.y * h - 8;
-    const tw = ctx.measureText(text).width + 10;
-    ctx.fillRect(tx - 4, ty - 16, tw, 22);
-    ctx.fillStyle = shape.color;
-    ctx.fillText(text, tx, ty);
-  }
-  ctx.restore();
-}

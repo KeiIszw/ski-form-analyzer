@@ -6,7 +6,8 @@
  */
 
 import type { FrameMetrics, LandmarkPoint } from '../types';
-import { drawSkeletonOnCanvas } from './motionPhoto';
+import { drawMarkupShape, type StrokeShape } from './markup';
+import { drawSkeletonOnCanvas } from './skeletonDraw';
 import { seekVideoTo } from './poseEngine';
 import {
   IDENTITY_VIEWPORT,
@@ -55,6 +56,7 @@ export async function exportAnnotatedVideo(params: {
   trackingCamera: TrackingKeyframe[];
   centerTrack: boolean;
   showSkeleton: boolean;
+  markupShapes?: StrokeShape[];
   onProgress?: (percent: number, message: string) => void;
   signal?: AbortSignal;
 }): Promise<ExportedVideoResult> {
@@ -64,6 +66,7 @@ export async function exportAnnotatedVideo(params: {
     trackingCamera,
     centerTrack,
     showSkeleton,
+    markupShapes = [],
     onProgress,
     signal,
   } = params;
@@ -142,6 +145,10 @@ export async function exportAnnotatedVideo(params: {
         visibility: pt.visibility,
       }));
       drawSkeletonOnCanvas(ctx, projected, outW, outH, 0, 0.92, 1);
+    }
+
+    for (const shape of markupShapes) {
+      drawMarkupShape(ctx, shape, outW, outH);
     }
 
     if (pose?.nearestFrame.detected) {

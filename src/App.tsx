@@ -1,8 +1,8 @@
 /**
  * EdgeTrace ルートアプリケーションコンポーネント。
  *
- * 4つの主要タブ（解析 / 分解写真 / 比較 / 履歴）を常時マウント状態で切り替え、
- * タブ移動で比較動画・マークアップ・分解写真・再生位置が失われないようにする。
+ * 3つの主要タブ（解析 / 比較 / 履歴）を常時マウント状態で切り替え、
+ * タブ移動で比較動画・マークアップ・再生位置が失われないようにする。
  * また、履歴から開いた過去ランが現在読み込み中の動画と一致するかを判定し、
  * 別動画へ誤って骨格オーバーレイが重なるのを防ぐ。
  */
@@ -10,12 +10,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { AnalyzedRun } from './types';
 import { AnalyzeTab } from './components/AnalyzeTab';
-import { MotionPhotoTab } from './components/MotionPhotoTab';
 import { CompareTab } from './components/CompareTab';
 import { HistoryTab } from './components/HistoryTab';
 import { deleteRunFromHistory, loadRunHistory, saveRunToHistory } from './lib/storage';
 
-type TabKey = 'analyze' | 'motion' | 'compare' | 'history';
+type TabKey = 'analyze' | 'compare' | 'history';
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabKey>('analyze');
@@ -23,16 +22,9 @@ export const App: React.FC = () => {
   const [videoFileName, setVideoFileName] = useState('');
   const [currentRun, setCurrentRun] = useState<AnalyzedRun | null>(null);
   const [historyRuns, setHistoryRuns] = useState<AnalyzedRun[]>([]);
-  const [motionPresetRange, setMotionPresetRange] = useState<{
-    startSec: number;
-    endSec: number;
-  } | null>(null);
 
   /** 現セッションで解析したラン ID と元動画 Blob URL の対応（別動画への誤重畳防止用）。 */
   const runVideoUrlMapRef = useRef<Map<string, string>>(new Map());
-
-  /** 解析タブで表示中の `<video>` を分解写真・書き出しでも再利用し、多重デコーダ競合を防ぐ。 */
-  const sharedVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // 起動時に IndexedDB から過去の解析履歴を読み込む
   useEffect(() => {
@@ -43,10 +35,12 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // Blob URL のメモリリークを防ぐため差し替え・アンマウント時に解放する
+  // Blob URL は旧 <video> のアンマウント完了後に遅延解放し、動画切替直後のデコーダ競合を防ぐ
   useEffect(() => {
+    if (!videoUrl) return;
+    const urlToRevoke = videoUrl;
     return () => {
-      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      window.setTimeout(() => URL.revokeObjectURL(urlToRevoke), 1000);
     };
   }, [videoUrl]);
 
@@ -55,7 +49,6 @@ export const App: React.FC = () => {
     setVideoUrl(nextUrl);
     setVideoFileName(file.name);
     setCurrentRun(null);
-    setMotionPresetRange(null);
   };
 
   const handleRunAnalyzed = async (run: AnalyzedRun) => {
@@ -80,11 +73,6 @@ export const App: React.FC = () => {
     } catch {
       // 削除エラーは無視
     }
-  };
-
-  const handleJumpToMotionPhoto = (startSec: number, endSec: number) => {
-    setMotionPresetRange({ startSec, endSec });
-    setActiveTab('motion');
   };
 
   const runMatchesVideo = Boolean(
@@ -114,19 +102,6 @@ export const App: React.FC = () => {
             <path d="M17 7h4v4" />
           </svg>
           <span>解析</span>
-        </button>
-
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === 'motion' ? 'active' : ''}`}
-          onClick={() => setActiveTab('motion')}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="3" y="4" width="18" height="16" rx="2" />
-            <circle cx="9" cy="10" r="2" />
-            <path d="M21 15l-5-5-6 6-3-3-4 4" />
-          </svg>
-          <span>分解写真</span>
         </button>
 
         <button
@@ -166,27 +141,10 @@ export const App: React.FC = () => {
             isActive={activeTab === 'analyze'}
             videoUrl={videoUrl}
             videoFileName={videoFileName}
-            sharedVideoRef={sharedVideoRef}
             currentRun={currentRun}
             runMatchesVideo={runMatchesVideo}
             onSelectVideo={handleSelectVideo}
             onRunAnalyzed={handleRunAnalyzed}
-            onJumpToMotionPhoto={handleJumpToMotionPhoto}
-          />
-        </div>
-
-        <div
-          style={{
-            display: activeTab === 'motion' ? 'flex' : 'none',
-            flexDirection: 'column',
-            gap: 14,
-          }}
-        >
-          <MotionPhotoTab
-            videoUrl={videoUrl}
-            sharedVideoRef={sharedVideoRef}
-            currentRun={runMatchesVideo ? currentRun : null}
-            presetRange={motionPresetRange}
           />
         </div>
 

@@ -1,7 +1,7 @@
 /**
  * EdgeTrace アプリ全体で共有する型定義。
  *
- * 解析パイプライン（poseEngine / skiMetrics / motionPhoto）、永続化（storage）、
+ * 解析パイプライン（poseEngine / skiMetrics / trackingView）、永続化（storage）、
  * および各 UI コンポーネント間のデータ契約を一箇所に集約する。
  */
 
@@ -168,20 +168,4 @@ export interface AnalyzedRun {
   summary: RunSummary;
   /** 指標から生成したコーチング提案一覧。 */
   coaching: CoachingItem[];
-}
-
-/** Motion Photo 生成オプション。 */
-export interface MotionPhotoOptions {
-  /** 抽出開始時刻（秒）。 */
-  startSec: number;
-  /** 抽出終了時刻（秒）。 */
-  endSec: number;
-  /** 合成するコマ数（4〜12）。 */
-  frameCount: number;
-  /** 背景処理モード。fixed=元の位置で合成、panSpread=カメラ追尾時に横展開。 */
-  layoutMode: 'fixed' | 'panSpread';
-  /** 重心（腰）の軌跡ラインを重ね描きするか。 */
-  showTrajectory: boolean;
-  /** 各コマの骨格ラインを重ね描きするか。 */
-  showSkeleton: boolean;
 }

@@ -117,7 +117,7 @@ select {
   bottom: 0;
   z-index: 30;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   height: calc(var(--nav-height) + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
   background: rgba(15, 23, 42, 0.96);
@@ -261,6 +261,33 @@ select {
   align-items: center;
   gap: 5px;
   margin-left: auto;
+}
+
+/* 折りたたみ式マークアップバー（解析・比較タブ共通） */
+.markup-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.markup-color-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  padding: 0;
+}
+
+.markup-color-dot.active {
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45);
 }
 
 .row {
@@ -815,13 +842,6 @@ input[type='range'] {
   border-radius: 10px;
   padding: 10px 12px;
   font-size: 0.84rem;
-}
-
-.motion-preview {
-  width: 100%;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  display: block;
 }
 
 .history-item {
