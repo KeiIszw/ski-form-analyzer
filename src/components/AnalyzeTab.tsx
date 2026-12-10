@@ -7,7 +7,13 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { AnalysisSettings, AnalyzedRun, FrameMetrics, TurnSegment } from '../types';
+import type {
+  AnalysisSettings,
+  AnalyzedRun,
+  CameraViewAngle,
+  FrameMetrics,
+  TurnSegment,
+} from '../types';
 import { drawSkeletonOnCanvas } from '../lib/motionPhoto';
 import { analyzeVideoRange, type AnalysisProgress } from '../lib/poseEngine';
 import {
@@ -18,6 +24,8 @@ import {
 } from '../lib/trackingView';
 
 interface AnalyzeTabProps {
+  /** タブが現在表示中か（非表示時は動画再生と rAF ループを一時停止する）。 */
+  isActive: boolean;
   /** 共有中の動画 Blob URL（他タブと共有）。 */
   videoUrl: string | null;
   /** 共有中の動画ファイル名。 */
@@ -26,6 +34,8 @@ interface AnalyzeTabProps {
   onSelectVideo: (file: File) => void;
   /** 現在の解析結果。 */
   currentRun: AnalyzedRun | null;
+  /** `currentRun` が現在表示中の `videoUrl` を解析したものと一致するか。 */
+  runMatchesVideo: boolean;
   /** 解析完了時のコールバック（履歴保存を含む）。 */
   onRunAnalyzed: (run: AnalyzedRun) => void;
   /** 指定ターン区間で Motion Photo タブへ遷移するコールバック。 */
@@ -35,11 +45,16 @@ interface AnalyzeTabProps {
 /** スマホでも安全に完走しやすい推奨最大区間長（秒）。 */
 const RECOMMENDED_MAX_RANGE_SEC = 20;
 
+/** 30fps 動画向けの標準1コマ送り幅（秒）。 */
+const FRAME_STEP_SEC = 1 / 30;
+
 export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
+  isActive,
   videoUrl,
   videoFileName,
   onSelectVideo,
   currentRun,
+  runMatchesVideo,
   onRunAnalyzed,
   onJumpToMotionPhoto,
 }) => {
@@ -61,7 +76,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(15);
   const [sampleFps, setSampleFps] = useState(12);
-  const [maxDimension, setMaxDimension] = useState(640);
+  const [cameraView, setCameraView] = useState<CameraViewAngle>('rear');
   const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('full');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -94,9 +109,17 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   }, [playbackRate]);
 
+  // 他タブへ切り替えた際は再生と rAF 更新を停止してリソースを節約する
+  useEffect(() => {
+    if (!isActive && isPlaying) {
+      videoRef.current?.pause();
+      setIsPlaying(false);
+    }
+  }, [isActive, isPlaying]);
+
   // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、追尾カメラと骨格を滑らかに更新する
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || !isActive) return;
     let rafId = 0;
     const tick = () => {
       if (videoRef.current) {
@@ -106,13 +129,16 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying]);
+  }, [isPlaying, isActive]);
+
+  /** 現在表示中の動画と一致する解析結果のみ動画オーバーレイ・追尾の対象とする。 */
+  const activeVideoRun = runMatchesVideo ? currentRun : null;
 
   /** 解析結果から生成したスキーヤー中央自動追尾カメラ軌跡。 */
   const trackingCamera = useMemo(() => {
-    if (!currentRun || currentRun.frames.length === 0) return [];
-    return buildSmoothedTrackingCamera(currentRun.frames, trackZoom);
-  }, [currentRun, trackZoom]);
+    if (!activeVideoRun || activeVideoRun.frames.length === 0) return [];
+    return buildSmoothedTrackingCamera(activeVideoRun.frames, trackZoom);
+  }, [activeVideoRun, trackZoom]);
 
   /** 現在時刻の追尾ビューポート（追尾 OFF または未解析時は等倍全体）。 */
   const activeViewport = useMemo(() => {
@@ -122,9 +148,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   /** 現在時刻に合わせて前後フレームから補間した骨格データと代表メトリクス。 */
   const interpolatedPose = useMemo(() => {
-    if (!currentRun || currentRun.frames.length === 0) return null;
-    return interpolateLandmarksAtTime(currentRun.frames, currentTimeSec);
-  }, [currentRun, currentTimeSec]);
+    if (!activeVideoRun || activeVideoRun.frames.length === 0) return null;
+    return interpolateLandmarksAtTime(activeVideoRun.frames, currentTimeSec);
+  }, [activeVideoRun, currentTimeSec]);
 
   /** HUD 数値表示用の現在フレームメトリクス。 */
   const activeFrame: FrameMetrics | null = interpolatedPose?.nearestFrame ?? null;
@@ -197,8 +223,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       startSec,
       endSec: Math.max(startSec + 0.5, endSec),
       sampleFps,
-      maxDimension,
       modelVariant,
+      cameraView,
       initialTargetPoint: targetPoint,
     };
 
@@ -253,14 +279,17 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     const v = videoRef.current;
     if (!v) return;
     v.pause();
-    v.currentTime = Math.max(0, Math.min(durationSec, v.currentTime + deltaSec));
+    const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
+    v.currentTime = Math.max(0, Math.min(maxSec, v.currentTime + deltaSec));
   };
 
   const seekTo = (sec: number) => {
     const v = videoRef.current;
     if (!v) return;
-    v.currentTime = Math.max(0, Math.min(durationSec, sec));
-    setCurrentTimeSec(sec);
+    const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationSec;
+    const clamped = Math.max(0, Math.min(maxSec, sec));
+    v.currentTime = clamped;
+    setCurrentTimeSec(clamped);
   };
 
   const rangeLength = Math.max(0, endSec - startSec);
@@ -304,7 +333,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           </label>
         ) : (
           <>
-            <div className={currentRun ? 'video-with-gauge' : undefined}>
+            <div className={activeVideoRun ? 'video-with-gauge' : undefined}>
               <div className="video-stage">
                 <div
                   ref={viewportRef}
@@ -346,6 +375,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       onSeeked={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
                       onPlay={() => setIsPlaying(true)}
                       onPause={() => setIsPlaying(false)}
+                      onEnded={() => setIsPlaying(false)}
                     />
                     <canvas ref={overlayCanvasRef} />
                   </div>
@@ -377,10 +407,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 )}
               </div>
 
-              {currentRun && (
+              {activeVideoRun && (
                 <VerticalInclinationGauge
-                  frames={currentRun.frames}
-                  turns={currentRun.turns}
+                  frames={activeVideoRun.frames}
+                  turns={activeVideoRun.turns}
                   currentTimeSec={currentTimeSec}
                   currentInclinationDeg={activeFrame?.detected ? activeFrame.bodyInclinationDeg : null}
                   onSeek={seekTo}
@@ -393,10 +423,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 <button type="button" className="btn btn-sm" onClick={togglePlay}>
                   {isPlaying ? '一時停止' : '再生'}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => stepFrame(-1 / 15)}>
+                <button type="button" className="btn btn-sm" onClick={() => stepFrame(-FRAME_STEP_SEC)}>
                   -1コマ
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => stepFrame(1 / 15)}>
+                <button type="button" className="btn btn-sm" onClick={() => stepFrame(FRAME_STEP_SEC)}>
                   +1コマ
                 </button>
                 {[0.25, 0.5, 1.0].map((rate) => (
@@ -501,14 +531,26 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => setStartSec(Math.min(currentTimeSec, Math.max(0, endSec - 0.5)))}
+                    onClick={() => {
+                      const nextStart = Math.max(0, Math.min(currentTimeSec, Math.max(0, durationSec - 0.5)));
+                      setStartSec(nextStart);
+                      if (endSec < nextStart + 0.5) {
+                        setEndSec(Math.min(durationSec, nextStart + 0.5));
+                      }
+                    }}
                   >
                     現在位置を開始点に
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => setEndSec(Math.max(currentTimeSec, startSec + 0.5))}
+                    onClick={() => {
+                      const nextEnd = Math.min(durationSec, Math.max(0.5, currentTimeSec));
+                      setEndSec(nextEnd);
+                      if (startSec > nextEnd - 0.5) {
+                        setStartSec(Math.max(0, nextEnd - 0.5));
+                      }
+                    }}
                   >
                     現在位置を終了点に
                   </button>
@@ -534,13 +576,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   </select>
                   <select
                     className="select-input"
-                    value={maxDimension}
-                    onChange={(e) => setMaxDimension(Number(e.target.value))}
-                    aria-label="解析解像度"
+                    value={cameraView}
+                    onChange={(e) => setCameraView(e.target.value as CameraViewAngle)}
+                    aria-label="撮影視点（左右判定）"
                   >
-                    <option value={480}>480p（スマホ推奨）</option>
-                    <option value={640}>640p（標準）</option>
-                    <option value={720}>720p（PC向け）</option>
+                    <option value="rear">後ろ・画面基準（左傾=左ターン）</option>
+                    <option value="front">正面撮影（本人左右に反転補正）</option>
                   </select>
                   <select
                     className="select-input"
@@ -594,6 +635,12 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
       {currentRun && (
         <>
+          {!runMatchesVideo && (
+            <div className="warning-banner">
+              履歴ラン「{currentRun.fileName}」の解析結果を表示中です（現在選択中の動画とは別ランのため、動画上への骨格・追尾重ね表示はオフにしています）。
+            </div>
+          )}
+
           <div className="card">
             <div className="card-title">
               <span>2. フォーム解析サマリー</span>

@@ -108,6 +108,14 @@ describe('computeFrameMetrics', () => {
     expect(frame.shoulderTiltDeg).toBeCloseTo(5, 0);
   });
 
+  it('正面撮影モード（front）では内傾角の左右符号がスキーヤー本人基準へ反転する', () => {
+    const pose = buildSyntheticPose({ lowerTiltDeg: 28, upperTiltDeg: 14 });
+    const rearFrame = computeFrameMetrics(pose, 1.0, 'rear');
+    const frontFrame = computeFrameMetrics(pose, 1.0, 'front');
+    expect(rearFrame.bodyInclinationDeg).toBeGreaterThan(0);
+    expect(frontFrame.bodyInclinationDeg).toBeCloseTo(-rearFrame.bodyInclinationDeg, 1);
+  });
+
   it('信頼度が低いランドマークは未検出として扱う', () => {
     const pose = buildSyntheticPose({ lowerTiltDeg: 20, upperTiltDeg: 10, visibility: 0.1 });
     const frame = computeFrameMetrics(pose, 0.5);

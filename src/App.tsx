@@ -1,11 +1,13 @@
 /**
  * EdgeTrace ルートアプリケーションコンポーネント。
  *
- * 4つの主要タブ（解析 / Motion Photo / 並列比較 / 履歴）を統合し、
- * 選択中の動画 URL と IndexedDB の解析履歴をタブ間で共有する。
+ * 4つの主要タブ（解析 / 分解写真 / 比較 / 履歴）を常時マウント状態で切り替え、
+ * タブ移動で比較動画・マークアップ・分解写真・再生位置が失われないようにする。
+ * また、履歴から開いた過去ランが現在読み込み中の動画と一致するかを判定し、
+ * 別動画へ誤って骨格オーバーレイが重なるのを防ぐ。
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { AnalyzedRun } from './types';
 import { AnalyzeTab } from './components/AnalyzeTab';
 import { MotionPhotoTab } from './components/MotionPhotoTab';
@@ -25,6 +27,9 @@ export const App: React.FC = () => {
     startSec: number;
     endSec: number;
   } | null>(null);
+
+  /** 現セッションで解析したラン ID と元動画 Blob URL の対応（別動画への誤重畳防止用）。 */
+  const runVideoUrlMapRef = useRef<Map<string, string>>(new Map());
 
   // 起動時に IndexedDB から過去の解析履歴を読み込む
   useEffect(() => {
@@ -51,6 +56,9 @@ export const App: React.FC = () => {
   };
 
   const handleRunAnalyzed = async (run: AnalyzedRun) => {
+    if (videoUrl) {
+      runVideoUrlMapRef.current.set(run.id, videoUrl);
+    }
     setCurrentRun(run);
     setHistoryRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
     try {
@@ -61,6 +69,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteRun = async (id: string) => {
+    runVideoUrlMapRef.current.delete(id);
     setHistoryRuns((prev) => prev.filter((r) => r.id !== id));
     if (currentRun?.id === id) setCurrentRun(null);
     try {
@@ -74,6 +83,10 @@ export const App: React.FC = () => {
     setMotionPresetRange({ startSec, endSec });
     setActiveTab('motion');
   };
+
+  const runMatchesVideo = Boolean(
+    currentRun && videoUrl && runVideoUrlMapRef.current.get(currentRun.id) === videoUrl,
+  );
 
   return (
     <div className="app-shell">
@@ -140,25 +153,56 @@ export const App: React.FC = () => {
       </nav>
 
       <main className="app-main">
-        {activeTab === 'analyze' && (
+        <div
+          style={{
+            display: activeTab === 'analyze' ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
           <AnalyzeTab
+            isActive={activeTab === 'analyze'}
             videoUrl={videoUrl}
             videoFileName={videoFileName}
-            onSelectVideo={handleSelectVideo}
             currentRun={currentRun}
+            runMatchesVideo={runMatchesVideo}
+            onSelectVideo={handleSelectVideo}
             onRunAnalyzed={handleRunAnalyzed}
             onJumpToMotionPhoto={handleJumpToMotionPhoto}
           />
-        )}
-        {activeTab === 'motion' && (
+        </div>
+
+        <div
+          style={{
+            display: activeTab === 'motion' ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
           <MotionPhotoTab
             videoUrl={videoUrl}
-            currentRun={currentRun}
+            currentRun={runMatchesVideo ? currentRun : null}
             presetRange={motionPresetRange}
           />
-        )}
-        {activeTab === 'compare' && <CompareTab primaryVideoUrl={videoUrl} />}
-        {activeTab === 'history' && (
+        </div>
+
+        <div
+          style={{
+            display: activeTab === 'compare' ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
+          <CompareTab isActive={activeTab === 'compare'} primaryVideoUrl={videoUrl} />
+        </div>
+
+        <div
+          style={{
+            display: activeTab === 'history' ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
           <HistoryTab
             runs={historyRuns}
             onOpenRun={(run) => {
@@ -167,7 +211,7 @@ export const App: React.FC = () => {
             }}
             onDeleteRun={handleDeleteRun}
           />
-        )}
+        </div>
       </main>
     </div>
   );

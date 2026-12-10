@@ -955,7 +955,11 @@ export async function analyzeVideoRange(
         thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
       }
 
-      const frameMetric = computeFrameMetrics(stepOut.landmarks, actualTimeSec);
+      const frameMetric = computeFrameMetrics(
+        stepOut.landmarks,
+        actualTimeSec,
+        settings.cameraView ?? 'rear',
+      );
       if (stepOut.activeBox) {
         frameMetric.bbox = {
           x: Math.round((stepOut.activeBox.x1 / origWidth) * 10000) / 10000,

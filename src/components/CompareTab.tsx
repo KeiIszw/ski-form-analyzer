@@ -3,14 +3,16 @@
  *
  * 2本のスキー動画（例: 自分の過去ランと今回、またはお手本と自分）を並べて
  * 同期ポイント合わせ・スロー再生・コマ送りを行うとともに、
- * 動画上の Canvas オーバーレイへ自由線・直線・3点角度計測を描画できる。
+ * 動画実アスペクト比に完全一致した Canvas オーバーレイへ自由線・直線・3点角度計測を描画できる。
  */
 
 import React, { useEffect, useRef, useState } from 'react';
 import { computeJointAngleDeg } from '../lib/skiMetrics';
 
 interface CompareTabProps {
-  /** 解析タブで読み込み済みの動画 URL（動画Aの初期値として引き継ぐ）。 */
+  /** タブが現在表示中か（非表示時は自動一時停止・再表示時に Canvas を再計測する）。 */
+  isActive: boolean;
+  /** 解析タブで読み込み済みの動画 URL（動画Aの初期値として引き継ぐ。破棄は App 側が管理）。 */
   primaryVideoUrl: string | null;
 }
 
@@ -22,12 +24,16 @@ interface StrokeShape {
   points: Array<{ x: number; y: number }>;
 }
 
-export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
+/** 30fps 動画向けの標準1コマ送り幅（秒）。 */
+const FRAME_STEP_SEC = 1 / 30;
+
+export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUrl }) => {
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
 
-  const [urlA, setUrlA] = useState<string | null>(primaryVideoUrl);
-  const [urlB, setUrlB] = useState<string | null>(null);
+  // このタブ内で独自に選んだ動画のみローカル Blob URL として管理・解放する
+  const [localUrlA, setLocalUrlA] = useState<string | null>(null);
+  const [localUrlB, setLocalUrlB] = useState<string | null>(null);
   const [syncOffsetA, setSyncOffsetA] = useState(0);
   const [syncOffsetB, setSyncOffsetB] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(0.5);
@@ -38,12 +44,38 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
   const [shapesA, setShapesA] = useState<StrokeShape[]>([]);
   const [shapesB, setShapesB] = useState<StrokeShape[]>([]);
 
-  // 動画Aがまだ未設定なら、解析タブの動画を引き継ぐ
+  const urlA = localUrlA ?? primaryVideoUrl;
+  const urlB = localUrlB;
+
+  // ローカル生成した Blob URL のメモリリークを防ぐため差し替え・アンマウント時に解放する
   useEffect(() => {
-    if (primaryVideoUrl && !urlA) {
-      setUrlA(primaryVideoUrl);
+    return () => {
+      if (localUrlA) URL.revokeObjectURL(localUrlA);
+    };
+  }, [localUrlA]);
+
+  useEffect(() => {
+    return () => {
+      if (localUrlB) URL.revokeObjectURL(localUrlB);
+    };
+  }, [localUrlB]);
+
+  // 解析タブの動画が変わった際に同期点・描画の整合性を保つ（動画Aを自動引き継ぎ中の場合）
+  useEffect(() => {
+    if (!localUrlA) {
+      setSyncOffsetA(0);
+      setShapesA([]);
     }
-  }, [primaryVideoUrl, urlA]);
+  }, [primaryVideoUrl, localUrlA]);
+
+  // 他タブへ切り替えた際は再生を止めてリソース消費を防ぐ
+  useEffect(() => {
+    if (!isActive && isPlaying) {
+      videoARef.current?.pause();
+      videoBRef.current?.pause();
+      setIsPlaying(false);
+    }
+  }, [isActive, isPlaying]);
 
   useEffect(() => {
     if (videoARef.current) videoARef.current.playbackRate = playbackRate;
@@ -53,11 +85,11 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
   const handleFilePick = (side: 'A' | 'B', file: File) => {
     const nextUrl = URL.createObjectURL(file);
     if (side === 'A') {
-      setUrlA(nextUrl);
+      setLocalUrlA(nextUrl);
       setSyncOffsetA(0);
       setShapesA([]);
     } else {
-      setUrlB(nextUrl);
+      setLocalUrlB(nextUrl);
       setSyncOffsetB(0);
       setShapesB([]);
     }
@@ -89,8 +121,8 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
     a?.pause();
     b?.pause();
     setIsPlaying(false);
-    if (a) a.currentTime = syncOffsetA;
-    if (b) b.currentTime = syncOffsetB;
+    if (a) a.currentTime = clampVideoTime(a, syncOffsetA);
+    if (b) b.currentTime = clampVideoTime(b, syncOffsetB);
   };
 
   const stepBoth = (deltaSec: number) => {
@@ -99,8 +131,16 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
     a?.pause();
     b?.pause();
     setIsPlaying(false);
-    if (a) a.currentTime = Math.max(0, a.currentTime + deltaSec);
-    if (b) b.currentTime = Math.max(0, b.currentTime + deltaSec);
+    if (a) a.currentTime = clampVideoTime(a, a.currentTime + deltaSec);
+    if (b) b.currentTime = clampVideoTime(b, b.currentTime + deltaSec);
+  };
+
+  const handleAnyVideoEnded = () => {
+    const aPaused = !videoARef.current || videoARef.current.paused || videoARef.current.ended;
+    const bPaused = !videoBRef.current || videoBRef.current.paused || videoBRef.current.ended;
+    if (aPaused && bPaused) {
+      setIsPlaying(false);
+    }
   };
 
   return (
@@ -122,10 +162,10 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
           <button type="button" className="btn btn-sm" onClick={jumpToSyncStart}>
             同期点へ戻す
           </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepBoth(-1 / 15)}>
+          <button type="button" className="btn btn-sm" onClick={() => stepBoth(-FRAME_STEP_SEC)}>
             -1コマ
           </button>
-          <button type="button" className="btn btn-sm" onClick={() => stepBoth(1 / 15)}>
+          <button type="button" className="btn btn-sm" onClick={() => stepBoth(FRAME_STEP_SEC)}>
             +1コマ
           </button>
           {[0.25, 0.5, 1.0].map((rate) => (
@@ -191,9 +231,11 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
       <div className="compare-grid">
         <ComparePane
           label="動画 A"
+          isActive={isActive}
           videoRef={videoARef}
           videoUrl={urlA}
           syncOffset={syncOffsetA}
+          playbackRate={playbackRate}
           drawTool={drawTool}
           drawColor={drawColor}
           shapes={shapesA}
@@ -202,12 +244,15 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
           onSetSyncHere={() => {
             if (videoARef.current) setSyncOffsetA(videoARef.current.currentTime);
           }}
+          onVideoEnded={handleAnyVideoEnded}
         />
         <ComparePane
           label="動画 B（比較対象）"
+          isActive={isActive}
           videoRef={videoBRef}
           videoUrl={urlB}
           syncOffset={syncOffsetB}
+          playbackRate={playbackRate}
           drawTool={drawTool}
           drawColor={drawColor}
           shapes={shapesB}
@@ -216,42 +261,76 @@ export const CompareTab: React.FC<CompareTabProps> = ({ primaryVideoUrl }) => {
           onSetSyncHere={() => {
             if (videoBRef.current) setSyncOffsetB(videoBRef.current.currentTime);
           }}
+          onVideoEnded={handleAnyVideoEnded}
         />
       </div>
     </>
   );
 };
 
+/** 動画の実尺内にシーク時刻を収める。 */
+function clampVideoTime(video: HTMLVideoElement, targetSec: number): number {
+  const maxSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetSec;
+  return Math.max(0, Math.min(maxSec, targetSec));
+}
+
 interface ComparePaneProps {
   label: string;
+  isActive: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string | null;
   syncOffset: number;
+  playbackRate: number;
   drawTool: DrawTool;
   drawColor: string;
   shapes: StrokeShape[];
   onShapesChange: React.Dispatch<React.SetStateAction<StrokeShape[]>>;
   onPickFile: (file: File) => void;
   onSetSyncHere: () => void;
+  onVideoEnded: () => void;
 }
 
-/** 1本分の動画＋マークアップ Canvas ペイン。 */
+/** 1本分の動画＋実アスペクト比一致マークアップ Canvas ペイン。 */
 const ComparePane: React.FC<ComparePaneProps> = ({
   label,
+  isActive,
   videoRef,
   videoUrl,
   syncOffset,
+  playbackRate,
   drawTool,
   drawColor,
   shapes,
   onShapesChange,
   onPickFile,
   onSetSyncHere,
+  onVideoEnded,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [draftShape, setDraftShape] = useState<StrokeShape | null>(null);
   const [angleBuffer, setAngleBuffer] = useState<Array<{ x: number; y: number }>>([]);
   const [timeSec, setTimeSec] = useState(0);
+  const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
+  const [canvasTick, setCanvasTick] = useState(0);
+
+  // 動画差し替え時にアスペクト比・現在時刻・途中入力を初期化する
+  useEffect(() => {
+    setVideoAspect(null);
+    setTimeSec(0);
+    setDraftShape(null);
+    setAngleBuffer([]);
+  }, [videoUrl]);
+
+  // ウィンドウリサイズやタブ再表示時に Canvas 実サイズを再計測して線ズレを防ぐ
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      setCanvasTick((n) => n + 1);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [videoUrl]);
 
   // 図形一覧・ドラッグ中図形を Canvas へ再描画する
   useEffect(() => {
@@ -261,6 +340,8 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     if (!ctx) return;
 
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     if (canvas.width !== w || canvas.height !== h) {
@@ -294,13 +375,13 @@ const ComparePane: React.FC<ComparePaneProps> = ({
       }
       ctx.restore();
     }
-  }, [shapes, draftShape, angleBuffer, drawColor]);
+  }, [shapes, draftShape, angleBuffer, drawColor, videoAspect, isActive, canvasTick]);
 
   const toNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
     };
   };
 
@@ -312,7 +393,10 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     if (drawTool === 'angle') {
       const next = [...angleBuffer, pt];
       if (next.length >= 3) {
-        onShapesChange((prev) => [...prev, { tool: 'angle', color: drawColor, points: next.slice(0, 3) }]);
+        onShapesChange((prev) => [
+          ...prev,
+          { tool: 'angle', color: drawColor, points: next.slice(0, 3) },
+        ]);
         setAngleBuffer([]);
       } else {
         setAngleBuffer(next);
@@ -360,6 +444,15 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     link.click();
   };
 
+  const handleLoadedMetadata = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      setVideoAspect({ width: v.videoWidth, height: v.videoHeight });
+    }
+    v.playbackRate = playbackRate;
+  };
+
   return (
     <div className="card">
       <div className="card-title">
@@ -373,6 +466,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
               style={{ display: 'none' }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = '';
                 if (file) onPickFile(file);
               }}
             />
@@ -393,6 +487,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
             accept="video/*"
             onChange={(e) => {
               const file = e.target.files?.[0];
+              e.target.value = '';
               if (file) onPickFile(file);
             }}
           />
@@ -400,21 +495,40 @@ const ComparePane: React.FC<ComparePaneProps> = ({
       ) : (
         <>
           <div className="video-stage">
-            <video
-              ref={videoRef}
-              src={videoUrl}
-              playsInline
-              muted
-              controls={drawTool === 'none'}
-              onTimeUpdate={(e) => setTimeSec(e.currentTarget.currentTime)}
-            />
-            <canvas
-              ref={canvasRef}
-              className={drawTool !== 'none' ? 'interactive' : ''}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-            />
+            <div
+              className="video-viewport"
+              style={
+                videoAspect
+                  ? {
+                      width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
+                      aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
+                    }
+                  : undefined
+              }
+            >
+              <div className="video-track-layer">
+                <video
+                  key={videoUrl}
+                  ref={videoRef}
+                  src={videoUrl}
+                  playsInline
+                  muted
+                  preload="auto"
+                  controls={drawTool === 'none'}
+                  onLoadedMetadata={handleLoadedMetadata}
+                  onTimeUpdate={(e) => setTimeSec(e.currentTarget.currentTime)}
+                  onSeeked={(e) => setTimeSec(e.currentTarget.currentTime)}
+                  onEnded={onVideoEnded}
+                />
+                <canvas
+                  ref={canvasRef}
+                  className={drawTool !== 'none' ? 'interactive' : ''}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                />
+              </div>
+            </div>
           </div>
           <div className="row-between" style={{ marginTop: 8 }}>
             <span className="muted">

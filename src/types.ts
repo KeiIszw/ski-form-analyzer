@@ -127,6 +127,9 @@ export interface RunSummary {
   detectionRatePct: number;
 }
 
+/** 動画の撮影アングル（左右ターン判定の符号補正に使用）。 */
+export type CameraViewAngle = 'rear' | 'front';
+
 /** 動画解析の実行パラメータ。 */
 export interface AnalysisSettings {
   /** 解析開始時刻（秒）。 */
@@ -135,10 +138,10 @@ export interface AnalysisSettings {
   endSec: number;
   /** 1秒あたりの抽出フレーム数。スマホ負荷軽減のため既定 12fps。 */
   sampleFps: number;
-  /** 解析時の長辺最大ピクセル数。 */
-  maxDimension: number;
-  /** 使用する 2段階骨格推定モデルの精度バリアント（lite: DEIMv2-Atto / full: DEIMv2-Pico）。 */
+  /** 使用する 2段階骨格推定モデルの精度バリアント（lite: RTMPose-M Body7 / full: ViTPose-Base）。 */
   modelVariant: 'lite' | 'full';
+  /** 撮影視点（rear: 追い撮り・画面基準 / front: 正面撮影・本人左右に反転補正）。 */
+  cameraView?: CameraViewAngle;
   /** 解析開始前にユーザーが動画上でタップ指定したスキーヤー初期位置（0〜1 正規化座標、任意）。 */
   initialTargetPoint?: { x: number; y: number } | null;
 }

@@ -31,36 +31,47 @@ function openDatabase(): Promise<IDBDatabase> {
 /** 解析結果を1件保存（同一 ID があれば上書き）する。 */
 export async function saveRunToHistory(run: AnalyzedRun): Promise<void> {
   const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(run);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('履歴の保存に失敗しました。'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(run);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('履歴の保存に失敗しました。'));
+      tx.onabort = () => reject(tx.error ?? new Error('履歴の保存が中断されました。'));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 /** 保存済みの全解析履歴を新しい順で取得する。 */
 export async function loadRunHistory(): Promise<AnalyzedRun[]> {
   const db = await openDatabase();
-  const runs = await new Promise<AnalyzedRun[]>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).getAll();
-    req.onsuccess = () => resolve((req.result as AnalyzedRun[]) ?? []);
-    req.onerror = () => reject(req.error ?? new Error('履歴の読み込みに失敗しました。'));
-  });
-  db.close();
-  return runs.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  try {
+    const runs = await new Promise<AnalyzedRun[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => resolve((req.result as AnalyzedRun[]) ?? []);
+      req.onerror = () => reject(req.error ?? new Error('履歴の読み込みに失敗しました。'));
+    });
+    return runs.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  } finally {
+    db.close();
+  }
 }
 
 /** 指定 ID の解析履歴を1件削除する。 */
 export async function deleteRunFromHistory(id: string): Promise<void> {
   const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('履歴の削除に失敗しました。'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('履歴の削除に失敗しました。'));
+      tx.onabort = () => reject(tx.error ?? new Error('履歴の削除が中断されました。'));
+    });
+  } finally {
+    db.close();
+  }
 }

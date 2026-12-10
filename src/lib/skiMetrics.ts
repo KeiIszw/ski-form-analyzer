@@ -9,6 +9,7 @@
  */
 
 import type {
+  CameraViewAngle,
   CoachingItem,
   FrameMetrics,
   LandmarkPoint,
@@ -80,13 +81,15 @@ function angleFromVerticalDeg(dx: number, dy: number): number {
 /**
  * 1フレーム分の33関節ランドマークからスキーフォーム指標を算出する。
  *
- * @param landmarks MediaPipe Pose の33点配列（未検出時は null または空配列）
+ * @param landmarks MediaPipe / RTMPose / ViTPose の33点配列（未検出時は null または空配列）
  * @param timeSec 動画内のタイムスタンプ（秒）
+ * @param cameraView 撮影視点（`front` 指定時は画面左右をスキーヤー本人の左右ターンへ反転補正する）
  * @returns 算出済み FrameMetrics。主要関節が欠損している場合は detected=false を返す。
  */
 export function computeFrameMetrics(
   landmarks: LandmarkPoint[] | null | undefined,
   timeSec: number,
+  cameraView: CameraViewAngle = 'rear',
 ): FrameMetrics {
   if (!landmarks || landmarks.length <= POSE_INDEX.RIGHT_ANKLE) {
     return createEmptyFrame(timeSec);
@@ -117,11 +120,10 @@ export function computeFrameMetrics(
   const hipMid = midpoint(lh, rh);
   const ankleMid = midpoint(la, ra);
 
-  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度）
-  const bodyInclinationDeg = angleFromVerticalDeg(
-    shoulderMid.x - ankleMid.x,
-    shoulderMid.y - ankleMid.y,
-  );
+  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度。正面撮影時は本人左右に合わせて符号反転する）
+  const viewSign = cameraView === 'front' ? -1 : 1;
+  const bodyInclinationDeg =
+    viewSign * angleFromVerticalDeg(shoulderMid.x - ankleMid.x, shoulderMid.y - ankleMid.y);
 
   // 2. 外向傾・アンギュレーション（下半身軸と上半身軸の傾き差の絶対値）
   const lowerBodyAngle = angleFromVerticalDeg(hipMid.x - ankleMid.x, hipMid.y - ankleMid.y);
