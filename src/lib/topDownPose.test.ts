@@ -13,10 +13,14 @@ import {
   computeInitialTapRoi,
   computeRtmposeCropSpec,
   computeTrackingRoi,
+  decodeRtmposeSimccToLandmarks33,
+  decodeVitPoseHeatmapsToLandmarks33,
   mapCocoWholeBody133ToLandmarks33,
   parseDeimv2BodyBoxes,
   parseDeimv2BodyBoxesInRoi,
+  parseDeimv2CocoPersonBoxesInRoi,
   rgbaToDeimv2BgrTensor,
+  rgbaToDeimv2CocoRgbTensor,
   rgbaToRtmposeRgbTensor,
   selectTargetSkierBox,
 } from './topDownPose';
@@ -155,5 +159,58 @@ describe('tracking ROI & initial tap lock-on', () => {
     const centerSkier = { x1: 900, y1: 400, x2: 1040, y2: 680, score: 0.96 };
     const picked = selectTargetSkierBox([centerSkier, leftSkier], null, 1920, 1080, tap);
     expect(picked).toEqual(leftSkier);
+  });
+});
+
+describe('DEIMv2-COCO & ViTPose / RTMPose-SimCC decoders', () => {
+  it('DEIMv2-N (COCO) の RGB 0..1 前処理と ROI 人物枠復元を行う', () => {
+    const rgba = new Uint8ClampedArray([255, 128, 0, 255]);
+    const rgb = rgbaToDeimv2CocoRgbTensor(rgba, 1, 1);
+    expect(rgb[0]).toBeCloseTo(1, 4);
+    expect(rgb[1]).toBeCloseTo(128 / 255, 4);
+    expect(rgb[2]).toBeCloseTo(0, 4);
+
+    const roi = { x: 200, y: 100, width: 400, height: 400 };
+    const boxes = parseDeimv2CocoPersonBoxesInRoi(
+      BigInt64Array.from([0n, 2n]),
+      new Float32Array([50, 40, 150, 240, 10, 10, 80, 80]),
+      new Float32Array([0.85, 0.95]),
+      roi,
+      0.3,
+    );
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].x1).toBe(250);
+    expect(boxes[0].y1).toBe(140);
+    expect(boxes[0].x2).toBe(350);
+    expect(boxes[0].y2).toBe(340);
+  });
+
+  it('ViTPose ヒートマップをサブピクセル補正付きで 33点正規化座標へ復号する', () => {
+    const hm = new Float32Array(17 * 64 * 48);
+    // left_shoulder (COCO 5 -> MP 11) のピークを (px=24, py=16) に設定し右隣をやや高くする
+    const plane = 64 * 48;
+    hm[5 * plane + 16 * 48 + 24] = 0.88;
+    hm[5 * plane + 16 * 48 + 25] = 0.5;
+    hm[5 * plane + 16 * 48 + 23] = 0.2;
+
+    const cropSpec = { cropX1: 100, cropY1: 50, scaleW: 192, scaleH: 256 };
+    const lm = decodeVitPoseHeatmapsToLandmarks33(hm, cropSpec, 1000, 500, 17, 48, 64);
+    // (24 + 0.25) / 48 * 192 + 100 = 197.0 -> 0.197
+    expect(lm[POSE_INDEX.LEFT_SHOULDER].x).toBeCloseTo(197 / 1000, 4);
+    expect(lm[POSE_INDEX.LEFT_SHOULDER].visibility).toBeCloseTo(0.88, 4);
+  });
+
+  it('RTMPose Body7-Halpe26 の SimCC 出力から体幹・足先を 33点へ復号する', () => {
+    const sx = new Float32Array(26 * 384);
+    const sy = new Float32Array(26 * 512);
+    // left_big_toe (Halpe26 idx 20 -> MP 31): binX=192 (->96px), binY=256 (->128px)
+    sx[20 * 384 + 192] = 0.78;
+    sy[20 * 512 + 256] = 0.72;
+
+    const cropSpec = { cropX1: 100, cropY1: 100, scaleW: 192, scaleH: 256 };
+    const lm = decodeRtmposeSimccToLandmarks33(sx, sy, 26, cropSpec, 1000, 1000);
+    expect(lm[31].x).toBeCloseTo(196 / 1000, 4);
+    expect(lm[31].y).toBeCloseTo(228 / 1000, 4);
+    expect(lm[31].visibility).toBeCloseTo(0.72, 4);
   });
 });

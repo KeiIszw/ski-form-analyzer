@@ -41,10 +41,10 @@ describe('buildSmoothedTrackingCamera & sampleTrackingViewport', () => {
     const track = buildSmoothedTrackingCamera(frames, 1.0);
     expect(track).toHaveLength(5);
 
-    // 体高 0.16 → 目標 0.50 のため約 3.125 倍にズームされる
+    // 体高 0.16 → 引き気味の目標 0.27 のため約 1.69 倍（上限 2.2 倍以内）にズームされる
     const mid = sampleTrackingViewport(track, 0.2);
-    expect(mid.scale).toBeGreaterThan(2.8);
-    expect(mid.scale).toBeLessThan(3.4);
+    expect(mid.scale).toBeGreaterThan(1.5);
+    expect(mid.scale).toBeLessThan(2.0);
     // スキーヤー中心 (約 0.39, 0.48) が表示領域のほぼ中央に来る
     const centeredX = (mid.cx - mid.cropX) / mid.cropW;
     const centeredY = (mid.cy - mid.cropY) / mid.cropH;

@@ -512,8 +512,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     onChange={(e) => setModelVariant(e.target.value as 'lite' | 'full')}
                     aria-label="AIモデル精度"
                   >
-                    <option value="full">DEIMv2-Pico + RTMPose-M（高精度・推奨）</option>
-                    <option value="lite">DEIMv2-Atto + RTMPose-M（軽量検出）</option>
+                    <option value="full">DEIMv2-N + ViTPose-Base（最高精度・推奨）</option>
+                    <option value="lite">DEIMv2-N + RTMPose-M Body7（高速・足先付き）</option>
                   </select>
                 </div>
 

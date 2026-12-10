@@ -32,11 +32,14 @@ export interface TrackingKeyframe extends TrackingViewport {
   timeSec: number;
 }
 
-/** スキーヤー体高が画面高さに占める既定目標割合（全身＋足元の雪面が見えるバランス）。 */
-const DEFAULT_TARGET_HEIGHT_RATIO = 0.5;
+/** スキーヤー体高が画面高さに占める既定目標割合（斜面・ライン・板の全体像が見える引き気味のバランス）。 */
+const DEFAULT_TARGET_HEIGHT_RATIO = 0.27;
 
-/** 自動ズーム倍率の上限（過度なデジタル拡大で画質が破綻するのを防ぐ）。 */
-const MAX_AUTO_ZOOM_SCALE = 4.5;
+/** 標準ズーム時の自動拡大倍率上限（過度なアップで圧迫感や画質劣化が出るのを防ぐ）。 */
+const BASE_MAX_AUTO_ZOOM_SCALE = 2.2;
+
+/** 拡大ズーム時も含めた絶対最大拡大倍率。 */
+const ABSOLUTE_MAX_ZOOM_SCALE = 3.0;
 
 /** ガウシアン平滑化の片側フレーム半径（12fps 換算で約 ±0.33 秒の滑らかな追尾）。 */
 const SMOOTH_WINDOW_RADIUS = 4;
@@ -127,7 +130,7 @@ function extractRawObservation(
 
 /** 中心と拡大率から画面外へはみ出さないビューポート矩形を計算する。 */
 function viewportFromCenterAndScale(cx: number, cy: number, scale: number): TrackingViewport {
-  const safeScale = clamp(scale, 1, MAX_AUTO_ZOOM_SCALE);
+  const safeScale = clamp(scale, 1, ABSOLUTE_MAX_ZOOM_SCALE);
   const cropW = 1 / safeScale;
   const cropH = 1 / safeScale;
   const cropX = clamp(cx - cropW * 0.5, 0, Math.max(0, 1 - cropW));
@@ -202,7 +205,9 @@ export function buildSmoothedTrackingCamera(
     weights.push(Math.exp(-(d * d) / (2 * SMOOTH_SIGMA * SMOOTH_SIGMA)));
   }
 
-  const targetHeightRatio = DEFAULT_TARGET_HEIGHT_RATIO * clamp(zoomMultiplier, 0.7, 1.8);
+  const safeZoom = clamp(zoomMultiplier, 0.7, 1.8);
+  const targetHeightRatio = DEFAULT_TARGET_HEIGHT_RATIO * safeZoom;
+  const maxScale = Math.min(ABSOLUTE_MAX_ZOOM_SCALE, BASE_MAX_AUTO_ZOOM_SCALE * safeZoom);
   const track: TrackingKeyframe[] = [];
 
   for (let i = 0; i < frames.length; i += 1) {
@@ -223,7 +228,7 @@ export function buildSmoothedTrackingCamera(
     const smoothCx = cxSum / wSum;
     const smoothCy = cySum / wSum;
     const smoothH = Math.max(0.08, hSum / wSum);
-    const scale = clamp(targetHeightRatio / smoothH, 1, MAX_AUTO_ZOOM_SCALE);
+    const scale = clamp(targetHeightRatio / smoothH, 1, maxScale);
 
     track.push({
       timeSec: frames[i].timeSec,

@@ -38,8 +38,17 @@ const IMAGENET_RGB_MEAN = [123.675, 116.28, 103.53] as const;
 /** ImageNet RGB 正規化の標準偏差（0〜255 スケール）。 */
 const IMAGENET_RGB_STD = [58.395, 57.12, 57.375] as const;
 
-/** DEIMv2-Wholebody34 における全身 `body` クラスの ID。 */
+/** DEIMv2-N (COCO) の固定入力解像度（正方形 640×640）。 */
+export const DEIMV2_COCO_INPUT_SIZE = 640;
+
+/** DEIMv2-Wholebody34 における全身 `body` クラスおよび COCO の `person` クラスの ID（いずれも 0）。 */
 export const DEIMV2_BODY_CLASS_ID = 0;
+
+/** ViTPose 出力ヒートマップの幅（192 / 4 = 48）。 */
+export const VITPOSE_HEATMAP_WIDTH = 48;
+
+/** ViTPose 出力ヒートマップの高さ（256 / 4 = 64）。 */
+export const VITPOSE_HEATMAP_HEIGHT = 64;
 
 /** 人物検出結果（元動画のピクセル座標系）。 */
 export interface DetectedBox {
@@ -85,6 +94,250 @@ export interface RtmposeCropSpec {
   srcRect: PixelRect;
   /** `192×256` キャンバス上の転送先矩形。 */
   dstRect: PixelRect;
+}
+
+/**
+ * Halpe-26（RTMPose Body7-Halpe26）および COCO-17（ViTPose）共通の 0〜16 体幹＋足先対応表。
+ */
+const HALPE26_TO_MP33: ReadonlyArray<readonly [number, number]> = [
+  [0, 0], // nose
+  [1, 2], // left_eye
+  [2, 5], // right_eye
+  [3, 7], // left_ear
+  [4, 8], // right_ear
+  [5, 11], // left_shoulder
+  [6, 12], // right_shoulder
+  [7, 13], // left_elbow
+  [8, 14], // right_elbow
+  [9, 15], // left_wrist
+  [10, 16], // right_wrist
+  [11, 23], // left_hip
+  [12, 24], // right_hip
+  [13, 25], // left_knee
+  [14, 26], // right_knee
+  [15, 27], // left_ankle
+  [16, 28], // right_ankle
+  [24, 29], // left_heel
+  [25, 30], // right_heel
+  [20, 31], // left_big_toe -> left_foot_index
+  [21, 32], // right_big_toe -> right_foot_index
+];
+
+/**
+ * DEIMv2-N (COCO) の出力（labels, boxes, scores）から人物（classId=0）枠を元動画ピクセル座標へ復元する。
+ *
+ * `orig_target_sizes` に `[roi.width, roi.height]` を渡しているため、`boxes` は ROI 左上原点基準の
+ * ピクセル座標（[x1, y1, x2, y2]）として返る。
+ */
+export function parseDeimv2CocoPersonBoxesInRoi(
+  labels: ArrayLike<number | bigint>,
+  boxesData: ArrayLike<number>,
+  scores: ArrayLike<number>,
+  roi: PixelRect,
+  scoreThreshold = 0.3,
+): DetectedBox[] {
+  const boxes: DetectedBox[] = [];
+  const count = Math.min(labels.length, scores.length, Math.floor(boxesData.length / 4));
+
+  for (let i = 0; i < count; i += 1) {
+    const classId = Number(labels[i]);
+    const score = Number(scores[i]);
+    if (classId !== DEIMV2_BODY_CLASS_ID || score < scoreThreshold) {
+      continue;
+    }
+
+    const base = i * 4;
+    let bx1 = Number(boxesData[base]);
+    let by1 = Number(boxesData[base + 1]);
+    let bx2 = Number(boxesData[base + 2]);
+    let by2 = Number(boxesData[base + 3]);
+
+    // 念のため 0〜1 正規化形式で返るモデルにも対応する
+    if (bx2 <= 1.5 && by2 <= 1.5) {
+      bx1 *= roi.width;
+      by1 *= roi.height;
+      bx2 *= roi.width;
+      by2 *= roi.height;
+    }
+
+    const x1 = roi.x + Math.max(0, Math.min(roi.width, bx1));
+    const y1 = roi.y + Math.max(0, Math.min(roi.height, by1));
+    const x2 = roi.x + Math.max(0, Math.min(roi.width, bx2));
+    const y2 = roi.y + Math.max(0, Math.min(roi.height, by2));
+
+    if (x2 - x1 < 4 || y2 - y1 < 4) {
+      continue;
+    }
+
+    boxes.push({ x1, y1, x2, y2, score });
+  }
+
+  return boxes;
+}
+
+/**
+ * Canvas の RGBA ピクセル配列を DEIMv2-COCO 入力用の NCHW RGB Float32 配列（0.0〜1.0）へ変換する。
+ */
+export function rgbaToDeimv2CocoRgbTensor(
+  rgba: Uint8ClampedArray,
+  width = DEIMV2_COCO_INPUT_SIZE,
+  height = DEIMV2_COCO_INPUT_SIZE,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  const target =
+    outBuffer && outBuffer.length === pixelCount * 3
+      ? outBuffer
+      : new Float32Array(pixelCount * 3);
+
+  const inv255 = 1 / 255;
+  const planeG = pixelCount;
+  const planeB = pixelCount * 2;
+  for (let i = 0; i < pixelCount; i += 1) {
+    const rgbaIdx = i * 4;
+    target[i] = rgba[rgbaIdx] * inv255;
+    target[planeG + i] = rgba[rgbaIdx + 1] * inv255;
+    target[planeB + i] = rgba[rgbaIdx + 2] * inv255;
+  }
+  return target;
+}
+
+/**
+ * ViTPose の 2D ヒートマップ出力 `[1, 17, 64, 48]` を元動画正規化の 33点ランドマークへ復号する。
+ *
+ * 標準の MMPose / ViTPose 実装と同じ ±0.25 ヒートマップピクセルのサブピクセル補正を適用する。
+ */
+export function decodeVitPoseHeatmapsToLandmarks33(
+  heatmaps: ArrayLike<number>,
+  cropSpec: Pick<RtmposeCropSpec, 'cropX1' | 'cropY1' | 'scaleW' | 'scaleH'>,
+  origWidth: number,
+  origHeight: number,
+  numKeypoints = 17,
+  hmWidth = VITPOSE_HEATMAP_WIDTH,
+  hmHeight = VITPOSE_HEATMAP_HEIGHT,
+): LandmarkPoint[] {
+  const safeW = Math.max(1, origWidth);
+  const safeH = Math.max(1, origHeight);
+  const landmarks: LandmarkPoint[] = Array.from({ length: 33 }, () => ({
+    x: 0,
+    y: 0,
+    z: 0,
+    visibility: 0,
+  }));
+
+  const planeSize = hmWidth * hmHeight;
+  for (const [cocoIdx, mpIdx] of HALPE26_TO_MP33) {
+    if (cocoIdx >= numKeypoints) continue;
+    const offset = cocoIdx * planeSize;
+    if (offset + planeSize > heatmaps.length) continue;
+
+    let bestIdx = 0;
+    let bestVal = -Infinity;
+    for (let j = 0; j < planeSize; j += 1) {
+      const v = Number(heatmaps[offset + j]);
+      if (v > bestVal) {
+        bestVal = v;
+        bestIdx = j;
+      }
+    }
+
+    const py = Math.floor(bestIdx / hmWidth);
+    const px = bestIdx - py * hmWidth;
+
+    let dx = 0;
+    let dy = 0;
+    if (px > 0 && px < hmWidth - 1) {
+      dx = Number(heatmaps[offset + bestIdx + 1]) > Number(heatmaps[offset + bestIdx - 1]) ? 0.25 : -0.25;
+    }
+    if (py > 0 && py < hmHeight - 1) {
+      dy =
+        Number(heatmaps[offset + bestIdx + hmWidth]) > Number(heatmaps[offset + bestIdx - hmWidth])
+          ? 0.25
+          : -0.25;
+    }
+
+    const absX = cropSpec.cropX1 + ((px + dx) / hmWidth) * cropSpec.scaleW;
+    const absY = cropSpec.cropY1 + ((py + dy) / hmHeight) * cropSpec.scaleH;
+    const visibility = Number.isFinite(bestVal) ? Math.max(0, Math.min(1, bestVal)) : 0;
+
+    landmarks[mpIdx] = {
+      x: absX / safeW,
+      y: absY / safeH,
+      z: 0,
+      visibility,
+    };
+  }
+
+  return landmarks;
+}
+
+/**
+ * RTMPose Body7-Halpe26 の SimCC 出力（`simcc_x`, `simcc_y`）を元動画正規化の 33点ランドマークへ復号する。
+ *
+ * SimCC 分割比は 2.0（幅 192 → 384 bins、高さ 256 → 512 bins）。
+ */
+export function decodeRtmposeSimccToLandmarks33(
+  simccX: ArrayLike<number>,
+  simccY: ArrayLike<number>,
+  numKeypoints: number,
+  cropSpec: Pick<RtmposeCropSpec, 'cropX1' | 'cropY1' | 'scaleW' | 'scaleH'>,
+  origWidth: number,
+  origHeight: number,
+  inputWidth = RTMPOSE_INPUT_WIDTH,
+  inputHeight = RTMPOSE_INPUT_HEIGHT,
+): LandmarkPoint[] {
+  const safeW = Math.max(1, origWidth);
+  const safeH = Math.max(1, origHeight);
+  const landmarks: LandmarkPoint[] = Array.from({ length: 33 }, () => ({
+    x: 0,
+    y: 0,
+    z: 0,
+    visibility: 0,
+  }));
+
+  const binsX = inputWidth * 2;
+  const binsY = inputHeight * 2;
+
+  for (const [kpIdx, mpIdx] of HALPE26_TO_MP33) {
+    if (kpIdx >= numKeypoints) continue;
+    const xOffset = kpIdx * binsX;
+    const yOffset = kpIdx * binsY;
+    if (xOffset + binsX > simccX.length || yOffset + binsY > simccY.length) continue;
+
+    let bestX = 0;
+    let maxValX = -Infinity;
+    for (let i = 0; i < binsX; i += 1) {
+      const v = Number(simccX[xOffset + i]);
+      if (v > maxValX) {
+        maxValX = v;
+        bestX = i;
+      }
+    }
+
+    let bestY = 0;
+    let maxValY = -Infinity;
+    for (let i = 0; i < binsY; i += 1) {
+      const v = Number(simccY[yOffset + i]);
+      if (v > maxValY) {
+        maxValY = v;
+        bestY = i;
+      }
+    }
+
+    const absX = cropSpec.cropX1 + (bestX / 2 / inputWidth) * cropSpec.scaleW;
+    const absY = cropSpec.cropY1 + (bestY / 2 / inputHeight) * cropSpec.scaleH;
+    const rawScore = Math.min(maxValX, maxValY);
+    const visibility = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0;
+
+    landmarks[mpIdx] = {
+      x: absX / safeW,
+      y: absY / safeH,
+      z: 0,
+      visibility,
+    };
+  }
+
+  return landmarks;
 }
 
 /**

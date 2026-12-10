@@ -29,8 +29,11 @@ export const POSE_INDEX = {
   RIGHT_ANKLE: 28,
 } as const;
 
-/** 関節を有効とみなす最低 visibility。雪上のウェアや板の重なりを考慮し 0.35 とする。 */
-const MIN_LANDMARK_VISIBILITY = 0.35;
+/** 単一関節を有効とみなす最低 visibility。雪煙で片足首が一時的に薄れる場面でも欠損させないため 0.25 とする。 */
+const MIN_LANDMARK_VISIBILITY = 0.25;
+
+/** 主要8関節の平均信頼度の下限。誤検出枠の低信頼フレーム全体を除外する。 */
+const MIN_AVG_CORE_CONFIDENCE = 0.35;
 
 /** ターンとして認定する最小内傾角（度）。直滑降の微小な揺れを除外するため 8° を下限とする。 */
 const MIN_TURN_PEAK_INCLINATION_DEG = 8;
@@ -102,10 +105,10 @@ export function computeFrameMetrics(
   const visibilities = keyPoints.map((p) => p.visibility ?? 1);
   const avgConfidence = visibilities.reduce((sum, v) => sum + v, 0) / visibilities.length;
 
-  // 肩・腰・足首のいずれかの信頼度が極端に低ければフレーム全体を未検出扱いとする
-  const coreVisible = [ls, rs, lh, rh, la, ra].every(
-    (p) => (p.visibility ?? 1) >= MIN_LANDMARK_VISIBILITY,
-  );
+  // 肩・腰・足首のいずれかが極端に低信頼、または全体平均が低ければ未検出扱いとする
+  const coreVisible =
+    avgConfidence >= MIN_AVG_CORE_CONFIDENCE &&
+    [ls, rs, lh, rh, la, ra].every((p) => (p.visibility ?? 1) >= MIN_LANDMARK_VISIBILITY);
   if (!coreVisible) {
     return createEmptyFrame(timeSec, avgConfidence);
   }
