@@ -23,6 +23,8 @@ function makeFrame(timeSec: number, bbox: FrameMetrics['bbox']): FrameMetrics {
     angulationDeg: 0,
     shoulderTiltDeg: 0,
     kneeFlexionDeg: 150,
+    leftKneeFlexionDeg: 150,
+    rightKneeFlexionDeg: 150,
     hipCenter: bbox ? { x: bbox.x + bbox.width * 0.5, y: bbox.y + bbox.height * 0.5 } : null,
     landmarks: null,
     bbox,
@@ -88,6 +90,8 @@ function makeLandmarkFrame(timeSec: number, x: number, y: number): FrameMetrics 
     angulationDeg: 10,
     shoulderTiltDeg: 3,
     kneeFlexionDeg: 135,
+    leftKneeFlexionDeg: 132,
+    rightKneeFlexionDeg: 138,
     hipCenter: { x, y },
     landmarks,
   };

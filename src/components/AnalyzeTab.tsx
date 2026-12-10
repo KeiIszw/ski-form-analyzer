@@ -34,7 +34,7 @@ import {
 import { exportAnnotatedVideo } from '../lib/videoExporter';
 
 interface AnalyzeTabProps {
-  /** タブが現在表示中か（非表示時は動画再生と rAF ループを一時停止する）。 */
+  /** タブが現在表示中か（非表示時は動画再生とフレーム同期ループを一時停止する）。 */
   isActive: boolean;
   /** 共有中の動画 Blob URL（他タブと共有）。 */
   videoUrl: string | null;
@@ -44,11 +44,17 @@ interface AnalyzeTabProps {
   onSelectVideo: (file: File) => void;
   /** 現在の解析結果。 */
   currentRun: AnalyzedRun | null;
-  /** `currentRun` が現在表示中の `videoUrl` を解析したものと一致するか。 */
-  runMatchesVideo: boolean;
-  /** 解析完了時のコールバック（履歴保存を含む）。 */
+  /** 解析完了時のコールバック。 */
   onRunAnalyzed: (run: AnalyzedRun) => void;
 }
+
+/** HTMLVideoElement.requestVideoFrameCallback の標準型（未定義環境でも型安全に扱う）。 */
+type VideoFrameCallbackVideo = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: DOMHighResTimeStamp, metadata: { mediaTime: number }) => void,
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
 
 /** スマホでも安全に完走しやすい推奨最大区間長（秒）。 */
 const RECOMMENDED_MAX_RANGE_SEC = 20;
@@ -62,10 +68,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   videoFileName,
   onSelectVideo,
   currentRun,
-  runMatchesVideo,
   onRunAnalyzed,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const trackLayerRef = useRef<HTMLDivElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -98,7 +104,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(15);
   const [sampleFps, setSampleFps] = useState(12);
-  const [cameraView, setCameraView] = useState<CameraViewAngle>('rear');
+  const [cameraView, setCameraView] = useState<CameraViewAngle>('front');
   const [modelVariant, setModelVariant] = useState<'lite' | 'full'>('lite');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -218,30 +224,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     }
   }, [isActive, isPlaying, videoRef]);
 
-  // 再生中は requestAnimationFrame で高頻度に再生時刻を同期し、トリミング終端で自動停止する
-  useEffect(() => {
-    if (!isPlaying || !isActive) return;
-    let rafId = 0;
-    const tick = () => {
-      const v = videoRef.current;
-      if (v) {
-        if (durationSec > 0 && v.currentTime >= endSec - 0.02) {
-          v.pause();
-          v.currentTime = endSec;
-          setCurrentTimeSec(endSec);
-          setIsPlaying(false);
-          return;
-        }
-        setCurrentTimeSec(v.currentTime);
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, isActive, videoRef, endSec, durationSec]);
-
-  /** 現在表示中の動画と一致する解析結果のみ動画オーバーレイ・追尾の対象とする。 */
-  const activeVideoRun = runMatchesVideo ? currentRun : null;
+  /** 現在表示中の動画の解析結果。 */
+  const activeVideoRun = currentRun;
 
   /** 解析結果から生成したスキーヤー中央自動追尾カメラ軌跡。 */
   const trackingCamera = useMemo(() => {
@@ -249,7 +233,123 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     return buildSmoothedTrackingCamera(activeVideoRun.frames, trackZoom);
   }, [activeVideoRun, trackZoom]);
 
-  /** 現在時刻の追尾ビューポート（解析中・書き出し中・追尾 OFF・未解析時は等倍全体）。 */
+  /**
+   * 再生中の rVFC コールバックから React 再描画を介さずに骨格 Canvas と追尾ズームを
+   * 同一フレーム内で直接同期描画するための最新状態スナップショット。
+   */
+  const syncRenderStateRef = useRef({
+    frames: [] as FrameMetrics[],
+    trackingCamera: [] as ReturnType<typeof buildSmoothedTrackingCamera>,
+    centerTrack: true,
+    showSkeleton: true,
+    busy: false,
+  });
+  syncRenderStateRef.current = {
+    frames: activeVideoRun?.frames ?? [],
+    trackingCamera,
+    centerTrack,
+    showSkeleton,
+    busy: isAnalyzing || isExporting,
+  };
+
+  /**
+   * 指定した実映像フレーム時刻（`mediaTime`）に合わせて追尾 transform と骨格 Canvas を即座に描画する。
+   * React 状態更新（1〜2フレーム遅延）をバイパスすることで再生中の骨格ズレを最小化する。
+   */
+  const renderOverlayAtTime = (mediaTimeSec: number) => {
+    const state = syncRenderStateRef.current;
+    const vp =
+      !state.busy && state.centerTrack && state.trackingCamera.length > 0
+        ? sampleTrackingViewport(state.trackingCamera, mediaTimeSec)
+        : IDENTITY_VIEWPORT;
+
+    const layer = trackLayerRef.current;
+    if (layer) {
+      layer.style.transform =
+        vp.scale > 1.001
+          ? `scale(${vp.scale.toFixed(4)}) translate(${(-vp.cropX * 100).toFixed(3)}%, ${(-vp.cropY * 100).toFixed(3)}%)`
+          : '';
+    }
+
+    const canvas = overlayCanvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return;
+
+    const w = video.videoWidth || 640;
+    const h = video.videoHeight || 360;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    if (!state.busy && state.showSkeleton && state.frames.length > 0) {
+      const pose = interpolateLandmarksAtTime(state.frames, mediaTimeSec);
+      if (pose) {
+        drawSkeletonOnCanvas(ctx, pose.landmarks, w, h, 0, 0.92, 1 / vp.scale);
+      }
+    }
+  };
+
+  // 再生中は requestVideoFrameCallback（未対応時は rAF）で実提示フレームの mediaTime へ直接同期描画する
+  useEffect(() => {
+    if (!isPlaying || !isActive) return;
+    const v = videoRef.current as VideoFrameCallbackVideo | null;
+    if (!v) return;
+
+    let cancelled = false;
+    let rvfcId: number | null = null;
+    let rafId = 0;
+
+    const handleFrameTime = (mediaTime: number): boolean => {
+      if (durationSec > 0 && mediaTime >= endSec - 0.02) {
+        v.pause();
+        v.currentTime = endSec;
+        renderOverlayAtTime(endSec);
+        setCurrentTimeSec(endSec);
+        setIsPlaying(false);
+        return false;
+      }
+      renderOverlayAtTime(mediaTime);
+      setCurrentTimeSec(mediaTime);
+      return true;
+    };
+
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      const onVideoFrame = (_now: DOMHighResTimeStamp, meta: { mediaTime: number }) => {
+        if (cancelled) return;
+        if (handleFrameTime(meta.mediaTime) && !cancelled) {
+          rvfcId = v.requestVideoFrameCallback!(onVideoFrame);
+        }
+      };
+      rvfcId = v.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      const tick = () => {
+        if (cancelled) return;
+        if (handleFrameTime(v.currentTime) && !cancelled) {
+          rafId = window.requestAnimationFrame(tick);
+        }
+      };
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    return () => {
+      cancelled = true;
+      if (rvfcId !== null && v.cancelVideoFrameCallback) {
+        try {
+          v.cancelVideoFrameCallback(rvfcId);
+        } catch {
+          // 無視
+        }
+      }
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, isActive, endSec, durationSec]);
+
+  /** 現在時刻の追尾ビューポート（静止画保存・DOM 初期スタイル用）。 */
   const activeViewport = useMemo(() => {
     if (isAnalyzing || isExporting || !centerTrack || trackingCamera.length === 0) {
       return IDENTITY_VIEWPORT;
@@ -266,35 +366,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   /** HUD 数値表示用の現在フレームメトリクス。 */
   const activeFrame: FrameMetrics | null = interpolatedPose?.nearestFrame ?? null;
 
-  // 動画の現在フレームに合わせて補間済み骨格オーバーレイを描画する（ズーム倍率に応じて線幅を補正）
+  // 停止中・シーク後・設定変更時にも骨格と追尾 transform を即時同期する
   useEffect(() => {
-    const canvas = overlayCanvasRef.current;
-    const video = videoRef.current;
-    if (!canvas || !video) return;
-
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 360;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    if (!isAnalyzing && !isExporting && showSkeleton && interpolatedPose) {
-      drawSkeletonOnCanvas(
-        ctx,
-        interpolatedPose.landmarks,
-        w,
-        h,
-        0,
-        0.92,
-        1 / activeViewport.scale,
-      );
-    }
-  }, [isAnalyzing, isExporting, interpolatedPose, showSkeleton, currentTimeSec, activeViewport.scale, videoRef]);
+    renderOverlayAtTime(currentTimeSec);
+  }, [isAnalyzing, isExporting, activeVideoRun, trackingCamera, centerTrack, showSkeleton, currentTimeSec]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -425,7 +500,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       const pills = [
         `内傾 ${activeFrame.bodyInclinationDeg}°`,
         `外向傾 ${activeFrame.angulationDeg}°`,
-        `膝 ${activeFrame.kneeFlexionDeg}°`,
+        `左膝 ${activeFrame.leftKneeFlexionDeg}°`,
+        `右膝 ${activeFrame.rightKneeFlexionDeg}°`,
       ];
       ctx.save();
       const fontSize = Math.max(14, Math.round(origW / 54));
@@ -750,6 +826,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     }
                   >
                     <div
+                      ref={trackLayerRef}
                       className="video-track-layer"
                       style={
                         activeViewport.scale > 1.001
@@ -768,21 +845,27 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         preload="auto"
                         onLoadedMetadata={handleLoadedMetadata}
                         onTimeUpdate={(e) => {
-                          // 解析・書き出し中の高速シーク時は UI 再描画ストームを防ぐ
+                          // 解析・書き出し中の高速シーク時、および rVFC 駆動中の再生時は重複更新を抑える
                           if (isBusyRef.current) return;
                           const v = e.currentTarget;
                           if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
                             v.pause();
                             v.currentTime = endSec;
+                            renderOverlayAtTime(endSec);
                             setCurrentTimeSec(endSec);
                             setIsPlaying(false);
                             return;
                           }
-                          setCurrentTimeSec(v.currentTime);
+                          if (v.paused) {
+                            renderOverlayAtTime(v.currentTime);
+                            setCurrentTimeSec(v.currentTime);
+                          }
                         }}
                         onSeeked={(e) => {
                           if (isBusyRef.current) return;
-                          setCurrentTimeSec(e.currentTarget.currentTime);
+                          const t = e.currentTarget.currentTime;
+                          renderOverlayAtTime(t);
+                          setCurrentTimeSec(t);
                         }}
                         onPlay={() => setIsPlaying(true)}
                         onPause={() => setIsPlaying(false)}
@@ -814,7 +897,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     <div className="hud-overlay">
                       <span className="hud-pill">内傾 {activeFrame.bodyInclinationDeg}°</span>
                       <span className="hud-pill">外向傾 {activeFrame.angulationDeg}°</span>
-                      <span className="hud-pill">膝 {activeFrame.kneeFlexionDeg}°</span>
+                      <span className="hud-pill">左膝 {activeFrame.leftKneeFlexionDeg}°</span>
+                      <span className="hud-pill">右膝 {activeFrame.rightKneeFlexionDeg}°</span>
                     </div>
                   )}
                 </div>
@@ -1160,6 +1244,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     <option value={10}>10 fps（高速・省メモリ）</option>
                     <option value={12}>12 fps（標準）</option>
                     <option value={20}>20 fps（滑らか）</option>
+                    <option value={30}>30 fps（ズレ最小・全フレーム）</option>
                   </select>
                   <select
                     className="select-input"
@@ -1167,8 +1252,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     onChange={(e) => setCameraView(e.target.value as CameraViewAngle)}
                     aria-label="撮影方向"
                   >
-                    <option value="rear">追い撮り（後ろから撮影）</option>
-                    <option value="front">正面・斜め前から撮影</option>
+                    <option value="front">正面撮り</option>
+                    <option value="rear">追い撮り</option>
                   </select>
                   <select
                     className="select-input"
@@ -1222,12 +1307,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
       {currentRun && (
         <>
-          {!runMatchesVideo && (
-            <div className="warning-banner">
-              履歴ラン「{currentRun.fileName}」の解析結果を表示中です（現在選択中の動画とは別ランのため、動画上への骨格・追尾重ね表示はオフにしています）。
-            </div>
-          )}
-
           <div className="card">
             <div className="card-title">
               <span>2. フォーム解析サマリー</span>
@@ -1263,11 +1342,17 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 </div>
               </div>
               <div className="metric-box">
-                <div className="metric-label">膝屈曲（左右平均） / 肩傾き</div>
-                <div className="metric-value">{currentRun.summary.avgKneeFlexionDeg}°</div>
-                <div className="metric-sub">
-                  肩傾き {currentRun.summary.avgShoulderTiltDeg}°
+                <div className="metric-label">膝角度（左 / 右）</div>
+                <div className="metric-value" style={{ fontSize: '1.08rem' }}>
+                  左 {currentRun.summary.avgLeftKneeFlexionDeg}° / 右{' '}
+                  {currentRun.summary.avgRightKneeFlexionDeg}°
                 </div>
+                <div className="metric-sub">左右平均 {currentRun.summary.avgKneeFlexionDeg}°</div>
+              </div>
+              <div className="metric-box">
+                <div className="metric-label">肩傾き</div>
+                <div className="metric-value">{currentRun.summary.avgShoulderTiltDeg}°</div>
+                <div className="metric-sub">水平基準の平均</div>
               </div>
             </div>
           </div>
@@ -1291,12 +1376,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     <div className="muted">
                       最大内傾 {turn.maxInclinationDeg}° / 外向傾 {turn.avgAngulationDeg}°
                     </div>
-                    <div className="muted">最小膝角 {turn.minKneeAngleDeg}°</div>
+                    <div className="muted">
+                      最小膝角 左 {turn.minLeftKneeAngleDeg}° / 右 {turn.minRightKneeAngleDeg}°
+                    </div>
                     <div className="row" style={{ marginTop: 4 }}>
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={!runMatchesVideo}
                         onClick={() => seekTo(turn.peakSec)}
                       >
                         ピークを見る

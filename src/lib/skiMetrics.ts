@@ -83,13 +83,13 @@ function angleFromVerticalDeg(dx: number, dy: number): number {
  *
  * @param landmarks MediaPipe / RTMPose / ViTPose の33点配列（未検出時は null または空配列）
  * @param timeSec 動画内のタイムスタンプ（秒）
- * @param cameraView 撮影視点（`front` 指定時は画面左右をスキーヤー本人の左右ターンへ反転補正する）
+ * @param cameraView 撮影視点（`front`: 正面撮り、`rear`: 追い撮り）
  * @returns 算出済み FrameMetrics。主要関節が欠損している場合は detected=false を返す。
  */
 export function computeFrameMetrics(
   landmarks: LandmarkPoint[] | null | undefined,
   timeSec: number,
-  cameraView: CameraViewAngle = 'rear',
+  cameraView: CameraViewAngle = 'front',
 ): FrameMetrics {
   if (!landmarks || landmarks.length <= POSE_INDEX.RIGHT_ANKLE) {
     return createEmptyFrame(timeSec);
@@ -120,8 +120,8 @@ export function computeFrameMetrics(
   const hipMid = midpoint(lh, rh);
   const ankleMid = midpoint(la, ra);
 
-  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度。正面撮影時は本人左右に合わせて符号反転する）
-  const viewSign = cameraView === 'front' ? -1 : 1;
+  // 1. 体全体の内傾角（足首中点 → 肩中点と鉛直軸の角度。正面撮りを +1、追い撮りを -1 として左右を合わせる）
+  const viewSign = cameraView === 'rear' ? -1 : 1;
   const bodyInclinationDeg =
     viewSign * angleFromVerticalDeg(shoulderMid.x - ankleMid.x, shoulderMid.y - ankleMid.y);
 
@@ -138,7 +138,7 @@ export function computeFrameMetrics(
     shoulderTiltDeg = 180 - shoulderTiltDeg;
   }
 
-  // 4. 左右膝の屈曲角度の平均
+  // 4. 左右膝の屈曲角度（左右個別＋平均）
   const leftKneeDeg = computeJointAngleDeg(lh, lk, la);
   const rightKneeDeg = computeJointAngleDeg(rh, rk, ra);
   const kneeFlexionDeg = (leftKneeDeg + rightKneeDeg) * 0.5;
@@ -151,6 +151,8 @@ export function computeFrameMetrics(
     angulationDeg: round1(angulationDeg),
     shoulderTiltDeg: round1(shoulderTiltDeg),
     kneeFlexionDeg: round1(kneeFlexionDeg),
+    leftKneeFlexionDeg: round1(leftKneeDeg),
+    rightKneeFlexionDeg: round1(rightKneeDeg),
     hipCenter: { x: round4(hipMid.x), y: round4(hipMid.y) },
     landmarks: landmarks.map((p) => ({
       x: round4(p.x),
@@ -171,6 +173,8 @@ function createEmptyFrame(timeSec: number, confidence = 0): FrameMetrics {
     angulationDeg: 0,
     shoulderTiltDeg: 0,
     kneeFlexionDeg: 180,
+    leftKneeFlexionDeg: 180,
+    rightKneeFlexionDeg: 180,
     hipCenter: null,
     landmarks: null,
   };
@@ -266,6 +270,8 @@ export function detectTurns(frames: FrameMetrics[]): TurnSegment[] {
     let sumAngulation = 0;
     let sumShoulder = 0;
     let minKneeAngleDeg = 180;
+    let minLeftKneeAngleDeg = 180;
+    let minRightKneeAngleDeg = 180;
 
     for (const frame of slice) {
       const absInc = Math.abs(frame.bodyInclinationDeg);
@@ -277,6 +283,12 @@ export function detectTurns(frames: FrameMetrics[]): TurnSegment[] {
       sumShoulder += frame.shoulderTiltDeg;
       if (frame.kneeFlexionDeg < minKneeAngleDeg) {
         minKneeAngleDeg = frame.kneeFlexionDeg;
+      }
+      if (frame.leftKneeFlexionDeg < minLeftKneeAngleDeg) {
+        minLeftKneeAngleDeg = frame.leftKneeFlexionDeg;
+      }
+      if (frame.rightKneeFlexionDeg < minRightKneeAngleDeg) {
+        minRightKneeAngleDeg = frame.rightKneeFlexionDeg;
       }
     }
 
@@ -295,6 +307,8 @@ export function detectTurns(frames: FrameMetrics[]): TurnSegment[] {
       avgAngulationDeg: round1(sumAngulation / slice.length),
       avgShoulderTiltDeg: round1(sumShoulder / slice.length),
       minKneeAngleDeg: round1(minKneeAngleDeg),
+      minLeftKneeAngleDeg: round1(minLeftKneeAngleDeg),
+      minRightKneeAngleDeg: round1(minRightKneeAngleDeg),
     });
   }
 
@@ -321,6 +335,8 @@ export function summarizeRun(frames: FrameMetrics[], turns: TurnSegment[]): RunS
       avgAngulationDeg: 0,
       avgShoulderTiltDeg: 0,
       avgKneeFlexionDeg: 180,
+      avgLeftKneeFlexionDeg: 180,
+      avgRightKneeFlexionDeg: 180,
       avgTurnDurationSec: 0,
       detectionRatePct,
     };
@@ -334,6 +350,8 @@ export function summarizeRun(frames: FrameMetrics[], turns: TurnSegment[]): RunS
   const avgAngulationDeg = mean(validFrames.map((f) => f.angulationDeg));
   const avgShoulderTiltDeg = mean(validFrames.map((f) => f.shoulderTiltDeg));
   const avgKneeFlexionDeg = mean(validFrames.map((f) => f.kneeFlexionDeg));
+  const avgLeftKneeFlexionDeg = mean(validFrames.map((f) => f.leftKneeFlexionDeg));
+  const avgRightKneeFlexionDeg = mean(validFrames.map((f) => f.rightKneeFlexionDeg));
   const avgTurnDurationSec = mean(turns.map((t) => t.durationSec));
 
   // 左右対称性スコア: 左右の最大内傾角差とターン時間差から算出（片側のみ検出時は 70 点基準）
@@ -376,6 +394,8 @@ export function summarizeRun(frames: FrameMetrics[], turns: TurnSegment[]): RunS
     avgAngulationDeg: round1(avgAngulationDeg),
     avgShoulderTiltDeg: round1(avgShoulderTiltDeg),
     avgKneeFlexionDeg: round1(avgKneeFlexionDeg),
+    avgLeftKneeFlexionDeg: round1(avgLeftKneeFlexionDeg),
+    avgRightKneeFlexionDeg: round1(avgRightKneeFlexionDeg),
     avgTurnDurationSec: round2(avgTurnDurationSec),
     detectionRatePct,
   };

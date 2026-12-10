@@ -1,8 +1,8 @@
 /**
  * EdgeTrace アプリ全体で共有する型定義。
  *
- * 解析パイプライン（poseEngine / skiMetrics / trackingView）、永続化（storage）、
- * および各 UI コンポーネント間のデータ契約を一箇所に集約する。
+ * 解析パイプライン（poseEngine / skiMetrics / trackingView）および
+ * 各 UI コンポーネント間のデータ契約を一箇所に集約する。
  */
 
 /** MediaPipe / RTMPose 互換の正規化ランドマーク座標（0.0〜1.0）。 */
@@ -51,6 +51,10 @@ export interface FrameMetrics {
    * 左右膝の平均屈曲角（度）。180° が完全伸展、110〜145° 程度が滑走時の目安。
    */
   kneeFlexionDeg: number;
+  /** 左膝の屈曲角（度、180° が完全伸展）。 */
+  leftKneeFlexionDeg: number;
+  /** 右膝の屈曲角（度、180° が完全伸展）。 */
+  rightKneeFlexionDeg: number;
   /** 腰中点の正規化座標（軌跡描画・ターン判定用）。 */
   hipCenter: { x: number; y: number } | null;
   /** オーバーレイ描画用の全33関節座標（未検出時は null）。 */
@@ -79,8 +83,12 @@ export interface TurnSegment {
   avgAngulationDeg: number;
   /** 区間内の平均肩傾き（度）。 */
   avgShoulderTiltDeg: number;
-  /** 区間内の最小膝角度（最も深く曲げた角度・度）。 */
+  /** 区間内の最小膝角度（左右平均・最も深く曲げた角度・度）。 */
   minKneeAngleDeg: number;
+  /** 区間内の最小左膝角度（度）。 */
+  minLeftKneeAngleDeg: number;
+  /** 区間内の最小右膝角度（度）。 */
+  minRightKneeAngleDeg: number;
 }
 
 /** コーチング提案1件。 */
@@ -119,8 +127,12 @@ export interface RunSummary {
   avgAngulationDeg: number;
   /** 全有効フレームの平均肩傾き（度）。 */
   avgShoulderTiltDeg: number;
-  /** 全有効フレームの平均膝角度（度）。 */
+  /** 全有効フレームの平均膝角度（左右平均・度）。 */
   avgKneeFlexionDeg: number;
+  /** 全有効フレームの平均左膝角度（度）。 */
+  avgLeftKneeFlexionDeg: number;
+  /** 全有効フレームの平均右膝角度（度）。 */
+  avgRightKneeFlexionDeg: number;
   /** 平均ターン所要時間（秒）。 */
   avgTurnDurationSec: number;
   /** 有効フレーム検出率（0〜100%）。 */
@@ -140,7 +152,7 @@ export interface AnalysisSettings {
   sampleFps: number;
   /** 使用する 2段階骨格推定モデルの精度バリアント（lite: RTMPose-M Body7 / full: ViTPose-Base）。 */
   modelVariant: 'lite' | 'full';
-  /** 撮影視点（rear: 追い撮り・画面基準 / front: 正面撮影・本人左右に反転補正）。 */
+  /** 撮影視点（front: 正面撮り / rear: 追い撮り）。 */
   cameraView?: CameraViewAngle;
   /** 解析開始前にユーザーが動画上でタップ指定したスキーヤー初期位置（0〜1 正規化座標、任意）。 */
   initialTargetPoint?: { x: number; y: number } | null;

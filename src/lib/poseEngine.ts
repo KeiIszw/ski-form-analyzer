@@ -573,17 +573,26 @@ async function inferFrameFallback(params: {
   };
 }
 
+/** HTMLVideoElement.requestVideoFrameCallback の標準型（未定義環境でも型安全に扱う）。 */
+type VideoFrameCallbackVideo = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: DOMHighResTimeStamp, metadata: { mediaTime: number }) => void,
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
 /**
- * `<video>` 要素を指定時刻へシークし、デコード済みフレームが描画可能な状態まで待つ。
+ * `<video>` 要素を指定時刻へシークし、デコード済みフレームが描画可能な状態まで待った上で、
+ * 実際に提示されたフレームの正確なタイムスタンプ（`mediaTime` 優先、未対応時は `currentTime`）を返す。
  *
- * Safari / Chrome では `seeked` 直後に GPU 側のフレーム差し替えが1フレーム遅れる場合があるため、
- * 2回の `requestAnimationFrame` を挟んでフレーム確定を待つ。
+ * `requestVideoFrameCallback` により Bフレームや 29.97fps の GOP 境界で起きる
+ * `video.currentTime` と実デコードフレームの ±1フレーム誤差を解消する。
  */
 export async function seekVideoTo(
   video: HTMLVideoElement,
   timeSec: number,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<number> {
   if (signal?.aborted) {
     throw new DOMException('解析がキャンセルされました。', 'AbortError');
   }
@@ -593,42 +602,76 @@ export async function seekVideoTo(
   const clamped = Math.max(0, Math.min(timeSec, maxTime));
   if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
-    return;
+    return Number.isFinite(video.currentTime) ? video.currentTime : clamped;
   }
 
-  await new Promise<void>((resolve, reject) => {
+  const rvfcVideo = video as VideoFrameCallbackVideo;
+
+  return new Promise<number>((resolve, reject) => {
     let settled = false;
-    const finish = (err?: unknown) => {
+    let rvfcHandle: number | null = null;
+    let fallbackRaf1 = 0;
+    let fallbackRaf2 = 0;
+
+    const cleanup = () => {
+      window.clearTimeout(timeoutId);
+      if (rvfcHandle !== null && rvfcVideo.cancelVideoFrameCallback) {
+        try {
+          rvfcVideo.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // 既に発火済みなら無視
+        }
+        rvfcHandle = null;
+      }
+      if (fallbackRaf1) window.cancelAnimationFrame(fallbackRaf1);
+      if (fallbackRaf2) window.cancelAnimationFrame(fallbackRaf2);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const finish = (presentedTime?: number, err?: unknown) => {
       if (settled) return;
       settled = true;
       cleanup();
       if (err) {
         reject(err);
       } else {
-        resolve();
+        const safeTime =
+          presentedTime !== undefined && Number.isFinite(presentedTime)
+            ? presentedTime
+            : Number.isFinite(video.currentTime)
+              ? video.currentTime
+              : clamped;
+        resolve(safeTime);
       }
     };
 
     const timeoutId = window.setTimeout(() => {
-      finish();
+      finish(video.currentTime);
     }, 5000);
 
+    // シークで新フレームが提示された瞬間、正確なフレーム PTS (mediaTime) を受け取って即完了する
+    if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+      rvfcHandle = rvfcVideo.requestVideoFrameCallback((_now, metadata) => {
+        rvfcHandle = null;
+        finish(metadata.mediaTime);
+      });
+    }
+
     const onSeeked = () => {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => finish());
+      // 同一フレーム着地などで rVFC が発火しない場合の安全フォールバック（2フレーム後に確定）
+      fallbackRaf1 = window.requestAnimationFrame(() => {
+        fallbackRaf2 = window.requestAnimationFrame(() => {
+          finish(video.currentTime);
+        });
       });
     };
     const onError = () => {
-      finish(new Error('動画フレームのシークに失敗しました。'));
+      finish(undefined, new Error('動画フレームのシークに失敗しました。'));
     };
     const onAbort = () => {
-      finish(new DOMException('解析がキャンセルされました。', 'AbortError'));
-    };
-    const cleanup = () => {
-      window.clearTimeout(timeoutId);
-      video.removeEventListener('seeked', onSeeked);
-      video.removeEventListener('error', onError);
-      signal?.removeEventListener('abort', onAbort);
+      finish(undefined, new DOMException('解析がキャンセルされました。', 'AbortError'));
     };
 
     video.addEventListener('seeked', onSeeked, { once: true });
@@ -889,9 +932,8 @@ export async function analyzeVideoRange(
       }
 
       const t = timestamps[i];
-      await seekVideoTo(video, t, signal);
-      // 実際にデコード着地した時刻を記録することで、GOP 境界や 29.97fps 丸めによる骨格ズレを防ぐ
-      const actualTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : t;
+      // requestVideoFrameCallback から得た実デコードフレームの正確な PTS を記録し、GOP 境界ズレを防ぐ
+      const actualTimeSec = await seekVideoTo(video, t, signal);
 
       let stepOut: FrameInferenceOutput;
       if (useWorker) {
@@ -947,7 +989,7 @@ export async function analyzeVideoRange(
       const frameMetric = computeFrameMetrics(
         stepOut.landmarks,
         actualTimeSec,
-        settings.cameraView ?? 'rear',
+        settings.cameraView ?? 'front',
       );
       if (stepOut.activeBox) {
         frameMetric.bbox = {

@@ -156,7 +156,8 @@ export async function exportAnnotatedVideo(params: {
       const pills = [
         `内傾 ${f.bodyInclinationDeg}°`,
         `外向傾 ${f.angulationDeg}°`,
-        `膝 ${f.kneeFlexionDeg}°`,
+        `左膝 ${f.leftKneeFlexionDeg}°`,
+        `右膝 ${f.rightKneeFlexionDeg}°`,
       ];
       ctx.save();
       const fontSize = Math.max(13, Math.round(outW / 54));

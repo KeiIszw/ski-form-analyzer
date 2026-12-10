@@ -117,7 +117,7 @@ select {
   bottom: 0;
   z-index: 30;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   height: calc(var(--nav-height) + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
   background: rgba(15, 23, 42, 0.96);
@@ -844,25 +844,6 @@ input[type='range'] {
   font-size: 0.84rem;
 }
 
-.history-item {
-  display: grid;
-  grid-template-columns: 88px 1fr;
-  gap: 12px;
-  align-items: center;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px;
-}
-
-.history-thumb {
-  width: 88px;
-  height: 62px;
-  object-fit: cover;
-  border-radius: 8px;
-  background: #000;
-}
-
 @media (min-width: 768px) {
   .app-shell {
     padding-bottom: 24px;
@@ -887,7 +868,7 @@ input[type='range'] {
   }
 
   .metrics-grid {
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
   }
 
   .compare-grid {

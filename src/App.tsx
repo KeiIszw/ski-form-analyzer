@@ -1,39 +1,22 @@
 /**
  * EdgeTrace ルートアプリケーションコンポーネント。
  *
- * 3つの主要タブ（解析 / 比較 / 履歴）を常時マウント状態で切り替え、
+ * 2つの主要タブ（解析 / 比較）を常時マウント状態で切り替え、
  * タブ移動で比較動画・マークアップ・再生位置が失われないようにする。
- * また、履歴から開いた過去ランが現在読み込み中の動画と一致するかを判定し、
- * 別動画へ誤って骨格オーバーレイが重なるのを防ぐ。
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { AnalyzedRun } from './types';
 import { AnalyzeTab } from './components/AnalyzeTab';
 import { CompareTab } from './components/CompareTab';
-import { HistoryTab } from './components/HistoryTab';
-import { deleteRunFromHistory, loadRunHistory, saveRunToHistory } from './lib/storage';
 
-type TabKey = 'analyze' | 'compare' | 'history';
+type TabKey = 'analyze' | 'compare';
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabKey>('analyze');
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoFileName, setVideoFileName] = useState('');
   const [currentRun, setCurrentRun] = useState<AnalyzedRun | null>(null);
-  const [historyRuns, setHistoryRuns] = useState<AnalyzedRun[]>([]);
-
-  /** 現セッションで解析したラン ID と元動画 Blob URL の対応（別動画への誤重畳防止用）。 */
-  const runVideoUrlMapRef = useRef<Map<string, string>>(new Map());
-
-  // 起動時に IndexedDB から過去の解析履歴を読み込む
-  useEffect(() => {
-    loadRunHistory()
-      .then((runs) => setHistoryRuns(runs))
-      .catch(() => {
-        // プライベートブラウジング等で IndexedDB が使えない場合は空のまま継続する
-      });
-  }, []);
 
   // Blob URL は旧 <video> のアンマウント完了後に遅延解放し、動画切替直後のデコーダ競合を防ぐ
   useEffect(() => {
@@ -50,34 +33,6 @@ export const App: React.FC = () => {
     setVideoFileName(file.name);
     setCurrentRun(null);
   };
-
-  const handleRunAnalyzed = async (run: AnalyzedRun) => {
-    if (videoUrl) {
-      runVideoUrlMapRef.current.set(run.id, videoUrl);
-    }
-    setCurrentRun(run);
-    setHistoryRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-    try {
-      await saveRunToHistory(run);
-    } catch {
-      // 保存失敗時も画面上の解析結果閲覧は継続させる
-    }
-  };
-
-  const handleDeleteRun = async (id: string) => {
-    runVideoUrlMapRef.current.delete(id);
-    setHistoryRuns((prev) => prev.filter((r) => r.id !== id));
-    if (currentRun?.id === id) setCurrentRun(null);
-    try {
-      await deleteRunFromHistory(id);
-    } catch {
-      // 削除エラーは無視
-    }
-  };
-
-  const runMatchesVideo = Boolean(
-    currentRun && videoUrl && runVideoUrlMapRef.current.get(currentRun.id) === videoUrl,
-  );
 
   return (
     <div className="app-shell">
@@ -115,18 +70,6 @@ export const App: React.FC = () => {
           </svg>
           <span>比較</span>
         </button>
-
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
-          onClick={() => setActiveTab('history')}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 7v5l3 2" />
-          </svg>
-          <span>履歴</span>
-        </button>
       </nav>
 
       <main className="app-main">
@@ -142,9 +85,8 @@ export const App: React.FC = () => {
             videoUrl={videoUrl}
             videoFileName={videoFileName}
             currentRun={currentRun}
-            runMatchesVideo={runMatchesVideo}
             onSelectVideo={handleSelectVideo}
-            onRunAnalyzed={handleRunAnalyzed}
+            onRunAnalyzed={setCurrentRun}
           />
         </div>
 
@@ -156,23 +98,6 @@ export const App: React.FC = () => {
           }}
         >
           <CompareTab isActive={activeTab === 'compare'} primaryVideoUrl={videoUrl} />
-        </div>
-
-        <div
-          style={{
-            display: activeTab === 'history' ? 'flex' : 'none',
-            flexDirection: 'column',
-            gap: 14,
-          }}
-        >
-          <HistoryTab
-            runs={historyRuns}
-            onOpenRun={(run) => {
-              setCurrentRun(run);
-              setActiveTab('analyze');
-            }}
-            onDeleteRun={handleDeleteRun}
-          />
         </div>
       </main>
     </div>
