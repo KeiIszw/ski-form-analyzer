@@ -156,7 +156,7 @@ export async function exportAnnotatedVideo(params: {
       const pills = [
         `内傾 ${f.bodyInclinationDeg}°`,
         `外向傾 ${f.angulationDeg}°`,
-        `肩角度 ${f.shoulderTiltDeg}°`,
+        `肩 ${f.shoulderTiltDeg}°`,
         `左膝 ${f.leftKneeFlexionDeg}°`,
         `右膝 ${f.rightKneeFlexionDeg}°`,
       ];

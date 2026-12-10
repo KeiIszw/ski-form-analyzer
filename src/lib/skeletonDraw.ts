@@ -1,7 +1,7 @@
 /**
  * 33関節ランドマークの骨格オーバーレイおよび指標別3点角度ハイライト描画モジュール。
  *
- * AnalyzeTab のライブ再生オーバーレイおよび動画／静止画書き出しで共通利用する。
+ * AnalyzeTab の単一 Canvas 合成再生および動画／静止画書き出しで共通利用する。
  */
 
 import type { FrameMetrics, LandmarkPoint } from '../types';
@@ -40,7 +40,7 @@ export const SKELETON_EDGES: ReadonlyArray<readonly [number, number]> = [
 /**
  * 任意の Canvas に33関節の骨格ラインを描画する共通ヘルパー。
  *
- * @param lineScale 追尾ズーム時に線が太くなりすぎないよう補正する係数（例: `1 / zoomScale`）
+ * @param lineScale 出力サイズに対する線幅の微調整係数（既定 1）
  */
 export function drawSkeletonOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -51,11 +51,11 @@ export function drawSkeletonOnCanvas(
   alpha = 0.9,
   lineScale = 1,
 ): void {
-  const safeScale = Math.max(0.22, Math.min(1, lineScale));
+  const safeScale = Math.max(0.25, Math.min(1.5, lineScale));
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = Math.max(1.4, (width / 260) * safeScale);
+  ctx.lineWidth = Math.max(1.2, (width / 520) * safeScale);
   ctx.lineCap = 'round';
 
   for (const [startIdx, endIdx] of SKELETON_EDGES) {
@@ -70,7 +70,7 @@ export function drawSkeletonOnCanvas(
   }
 
   ctx.fillStyle = '#34d399';
-  const r = Math.max(2, (width / 200) * safeScale);
+  const r = Math.max(1.8, (width / 380) * safeScale);
   for (const idx of Object.values(POSE_INDEX)) {
     const p = landmarks[idx];
     if (!p || (p.visibility ?? 1) < 0.25) continue;
@@ -141,7 +141,6 @@ function buildHighlightGeometry(
     const shoulderMid = midPx(ls, rs, width, height, offsetX);
     const ankleMid = midPx(la, ra, width, height, offsetX);
     const bodyLen = Math.max(24, Math.hypot(shoulderMid.x - ankleMid.x, shoulderMid.y - ankleMid.y));
-    // 鉛直基準点（足首中点の真上）を第1点とし、足首中点→肩中点との内傾角を示す
     const verticalRef = { x: ankleMid.x, y: ankleMid.y - bodyLen };
     return {
       p1: verticalRef,
@@ -158,7 +157,6 @@ function buildHighlightGeometry(
     const shoulderMid = midPx(ls, rs, width, height, offsetX);
     const hipMid = midPx(lh, rh, width, height, offsetX);
     const ankleMid = midPx(la, ra, width, height, offsetX);
-    // 外向傾は下半身軸（足首→腰）の延長線と上半身軸（腰→肩）の角度差
     return {
       p1: ankleMid,
       vertex: hipMid,
@@ -174,7 +172,6 @@ function buildHighlightGeometry(
     if (!isVisible([ls, rs])) return null;
     const leftSh = { x: ls.x * width + offsetX, y: ls.y * height };
     const rightSh = { x: rs.x * width + offsetX, y: rs.y * height };
-    // 左肩を頂点として右肩ラインと水平基準点の傾き角を示す
     const horizontalRef = { x: rightSh.x, y: leftSh.y };
     return {
       p1: horizontalRef,
@@ -182,7 +179,7 @@ function buildHighlightGeometry(
       p3: rightSh,
       dashFirstRay: true,
       color: '#a78bfa',
-      label: frame ? `肩角度 ${frame.shoulderTiltDeg}°` : '肩角度',
+      label: frame ? `肩 ${frame.shoulderTiltDeg}°` : '肩',
     };
   }
 
@@ -212,7 +209,7 @@ function buildHighlightGeometry(
 }
 
 /**
- * HUD で選択された角度指標に対応する3点・2線分・角度弧・数値バッジを骨格上にハイライト描画する。
+ * HUD で選択された角度指標に対応する3点・2線分・角度弧・数値ラベルを細身で見やすく描画する。
  */
 export function drawMetricAngleHighlight(
   ctx: CanvasRenderingContext2D,
@@ -227,9 +224,10 @@ export function drawMetricAngleHighlight(
   const geom = buildHighlightGeometry(metric, landmarks, frame, width, height, offsetX);
   if (!geom) return;
 
-  const safeScale = Math.max(0.22, Math.min(1, lineScale));
-  const strokeW = Math.max(2.4, (width / 170) * safeScale);
-  const pointR = Math.max(4.2, (width / 115) * safeScale);
+  // スキーヤー本体を隠さないよう、細めの線・小ぶりの3点・控えめな文字サイズに抑える
+  const safeScale = Math.max(0.25, Math.min(1.5, lineScale));
+  const strokeW = Math.max(1.4, (width / 620) * safeScale);
+  const pointR = Math.max(2.6, (width / 320) * safeScale);
   const { p1, vertex, p3, color, label } = geom;
 
   ctx.save();
@@ -247,33 +245,32 @@ export function drawMetricAngleHighlight(
     let diff = a2 - a1;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    const arcR = Math.max(pointR * 2.2, Math.min(len1, len2) * 0.36);
+    const arcR = Math.max(pointR * 2.5, Math.min(len1, len2) * 0.34);
 
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(vertex.x, vertex.y);
     ctx.arc(vertex.x, vertex.y, arcR, a1, a1 + diff, diff < 0);
     ctx.closePath();
-    ctx.globalAlpha = 0.28;
+    ctx.globalAlpha = 0.22;
     ctx.fillStyle = color;
     ctx.fill();
-    ctx.globalAlpha = 0.95;
+    ctx.globalAlpha = 0.9;
     ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(1.5, strokeW * 0.65);
+    ctx.lineWidth = Math.max(1.1, strokeW * 0.75);
     ctx.beginPath();
     ctx.arc(vertex.x, vertex.y, arcR, a1, a1 + diff, diff < 0);
     ctx.stroke();
     ctx.restore();
 
-    // 外向傾は下半身軸の延長ガイド線を頂点から少し伸ばして角度差を視覚化する
     if (geom.arcRay1) {
       const extLen = Math.min(len2, arcR * 1.45);
       const ex = vertex.x + (ray1.dx / len1) * extLen;
       const ey = vertex.y + (ray1.dy / len1) * extLen;
       ctx.save();
-      ctx.setLineDash([strokeW * 2, strokeW * 1.5]);
+      ctx.setLineDash([strokeW * 2.5, strokeW * 2]);
       ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(1.6, strokeW * 0.75);
+      ctx.lineWidth = Math.max(1.1, strokeW * 0.8);
       ctx.beginPath();
       ctx.moveTo(vertex.x, vertex.y);
       ctx.lineTo(ex, ey);
@@ -282,14 +279,14 @@ export function drawMetricAngleHighlight(
     }
   }
 
-  // 2. 角度を構成する2本の線分を暗色縁取り付きで強調描画する
+  // 2. 角度を構成する2本の線分を薄い暗色縁取り付きで細く描画する
   const drawRay = (from: { x: number; y: number }, to: { x: number; y: number }, dashed?: boolean) => {
     ctx.save();
     if (dashed) {
-      ctx.setLineDash([strokeW * 2.2, strokeW * 1.6]);
+      ctx.setLineDash([strokeW * 2.6, strokeW * 2]);
     }
-    ctx.strokeStyle = 'rgba(11, 18, 32, 0.85)';
-    ctx.lineWidth = strokeW + 2.5 * safeScale;
+    ctx.strokeStyle = 'rgba(11, 18, 32, 0.72)';
+    ctx.lineWidth = strokeW + 1.4 * safeScale;
     ctx.beginPath();
     ctx.moveTo(from.x, from.y);
     ctx.lineTo(to.x, to.y);
@@ -307,37 +304,37 @@ export function drawMetricAngleHighlight(
   drawRay(vertex, p1, geom.dashFirstRay);
   drawRay(vertex, p3, geom.dashSecondRay);
 
-  // 3. 角度を定義する3点（始点・頂点・終点）をはっきりした円で明示する
+  // 3. 角度を定義する3点（始点・頂点・終点）を細身の円で示す
   const points: Array<{ pt: { x: number; y: number }; isVertex: boolean }> = [
     { pt: p1, isVertex: false },
     { pt: vertex, isVertex: true },
     { pt: p3, isVertex: false },
   ];
   for (const { pt, isVertex } of points) {
-    const r = isVertex ? pointR * 1.25 : pointR;
+    const r = isVertex ? pointR * 1.18 : pointR;
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
     ctx.fillStyle = isVertex ? '#ffffff' : color;
     ctx.fill();
-    ctx.lineWidth = Math.max(1.6, strokeW * 0.65);
+    ctx.lineWidth = Math.max(1.1, strokeW * 0.7);
     ctx.strokeStyle = isVertex ? color : '#0b1220';
     ctx.stroke();
   }
 
-  // 4. 頂点付近に角度ラベルバッジを表示する
-  const fontSize = Math.max(11, Math.round((width / 46) * safeScale));
-  ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
-  const padX = Math.max(5, fontSize * 0.45);
-  const padY = Math.max(3, fontSize * 0.28);
+  // 4. 頂点付近に控えめで読みやすい数値ラベルを表示する
+  const fontSize = Math.max(10, Math.round((width / 82) * safeScale));
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+  const padX = Math.max(4, fontSize * 0.36);
+  const padY = Math.max(2, fontSize * 0.22);
   const textW = ctx.measureText(label).width;
   const boxW = textW + padX * 2;
   const boxH = fontSize + padY * 2;
-  const lx = Math.max(6, Math.min(width - boxW - 6, vertex.x + pointR * 1.8));
+  const lx = Math.max(6, Math.min(width - boxW - 6, vertex.x + pointR * 2.2));
   const ly = Math.max(6, Math.min(height - boxH - 6, vertex.y - boxH - pointR));
 
-  ctx.fillStyle = 'rgba(11, 18, 32, 0.88)';
+  ctx.fillStyle = 'rgba(11, 18, 32, 0.78)';
   ctx.strokeStyle = color;
-  ctx.lineWidth = Math.max(1.2, 1.8 * safeScale);
+  ctx.lineWidth = Math.max(1, 1.1 * safeScale);
   ctx.beginPath();
   ctx.rect(lx, ly, boxW, boxH);
   ctx.fill();

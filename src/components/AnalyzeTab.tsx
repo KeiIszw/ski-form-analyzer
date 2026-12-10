@@ -75,8 +75,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   onRunAnalyzed,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const trackLayerRef = useRef<HTMLDivElement | null>(null);
-  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
@@ -85,6 +84,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const isBusyRef = useRef(false);
   const isPlayingRef = useRef(false);
   const lastMediaTimeRef = useRef(0);
+  /** 停止中シークの rVFC 発火を追跡し、同一シークでの重複描画を防ぐトークン。 */
+  const seekPaintTokenRef = useRef(0);
+  const pendingSeekRvfcRef = useRef<number | null>(null);
 
   const [durationSec, setDurationSec] = useState(0);
   const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
@@ -264,62 +266,73 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   };
 
   /**
-   * 指定した実映像フレーム時刻（`mediaTime`）に合わせて追尾 transform と骨格 Canvas を即座に描画する。
-   * React の style prop や state 再描画と競合しないよう、`.video-track-layer` の `transform` は
-   * この関数のみが単独で更新し、フレーム切替時の1フレーム逆戻りブレを防ぐ。
+   * 映像フレーム・追尾クロップ・骨格・3点角度ハイライトを単一の表示 Canvas へ一括合成描画する。
+   *
+   * `<video>` と別レイヤーの CSS `transform`・骨格 Canvas を組み合わせると、
+   * GPU 動画デコーダと DOM コンポジタの更新が 1 VSync ズレて再生中・コマ送り時に一瞬ブレる。
+   * 1枚の Canvas へ同一フレーム内で原子的に描画することで、映像・ズーム・骨格のブレを原理的にゼロ化する。
    */
   const renderOverlayAtTime = (mediaTimeSec: number) => {
-    lastMediaTimeRef.current = mediaTimeSec;
-    const state = syncRenderStateRef.current;
-    const vp =
-      !state.busy && state.centerTrack && state.trackingCamera.length > 0
-        ? sampleTrackingViewport(state.trackingCamera, mediaTimeSec)
-        : IDENTITY_VIEWPORT;
-
-    const layer = trackLayerRef.current;
-    if (layer) {
-      const nextTransform =
-        vp.scale > 1.001
-          ? `scale(${vp.scale.toFixed(5)}) translate3d(${(-vp.cropX * 100).toFixed(4)}%, ${(-vp.cropY * 100).toFixed(4)}%, 0)`
-          : 'none';
-      if (layer.style.transform !== nextTransform) {
-        layer.style.transform = nextTransform;
-      }
-    }
-
-    const canvas = overlayCanvasRef.current;
     const video = videoRef.current;
-    if (!canvas || !video) return;
+    const canvas = displayCanvasRef.current;
+    if (!canvas || !video || video.readyState < 2 || video.videoWidth === 0) return;
 
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 360;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const state = syncRenderStateRef.current;
+    if (state.busy) return;
+
+    lastMediaTimeRef.current = mediaTimeSec;
+    const origW = video.videoWidth;
+    const origH = video.videoHeight;
+    if (canvas.width !== origW || canvas.height !== origH) {
+      canvas.width = origW;
+      canvas.height = origH;
     }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
 
-    if (!state.busy && (state.showSkeleton || state.highlightedMetric) && state.frames.length > 0) {
+    const vp =
+      state.centerTrack && state.trackingCamera.length > 0
+        ? sampleTrackingViewport(state.trackingCamera, mediaTimeSec)
+        : IDENTITY_VIEWPORT;
+
+    ctx.clearRect(0, 0, origW, origH);
+    ctx.drawImage(
+      video,
+      vp.cropX * origW,
+      vp.cropY * origH,
+      vp.cropW * origW,
+      vp.cropH * origH,
+      0,
+      0,
+      origW,
+      origH,
+    );
+
+    if ((state.showSkeleton || state.highlightedMetric) && state.frames.length > 0) {
       const pose = interpolateLandmarksAtTime(state.frames, mediaTimeSec);
       if (pose) {
+        // 追尾クロップ領域へランドマークを再射影し、映像と完全同一座標系で描画する
+        const projected: LandmarkPoint[] = pose.landmarks.map((pt) => ({
+          x: (pt.x - vp.cropX) / vp.cropW,
+          y: (pt.y - vp.cropY) / vp.cropH,
+          z: pt.z,
+          visibility: pt.visibility,
+        }));
         if (state.showSkeleton) {
-          // 指標ハイライト中は通常骨格を少し抑えて、対象の3点と角度を際立たせる
-          const baseAlpha = state.highlightedMetric ? 0.42 : 0.92;
-          drawSkeletonOnCanvas(ctx, pose.landmarks, w, h, 0, baseAlpha, 1 / vp.scale);
+          const baseAlpha = state.highlightedMetric ? 0.42 : 0.9;
+          drawSkeletonOnCanvas(ctx, projected, origW, origH, 0, baseAlpha, 1);
         }
         if (state.highlightedMetric) {
           drawMetricAngleHighlight(
             ctx,
             state.highlightedMetric,
-            pose.landmarks,
+            projected,
             pose.nearestFrame,
-            w,
-            h,
+            origW,
+            origH,
             0,
-            1 / vp.scale,
+            1,
           );
         }
       }
@@ -562,7 +575,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       const pills = [
         `内傾 ${activeFrame.bodyInclinationDeg}°`,
         `外向傾 ${activeFrame.angulationDeg}°`,
-        `肩角度 ${activeFrame.shoulderTiltDeg}°`,
+        `肩 ${activeFrame.shoulderTiltDeg}°`,
         `左膝 ${activeFrame.leftKneeFlexionDeg}°`,
         `右膝 ${activeFrame.rightKneeFlexionDeg}°`,
       ];
@@ -786,6 +799,33 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     seekTo(startSec);
   };
 
+  /**
+   * 停止中のシーク／コマ送り時に、次フレームのデコード完了（rVFC）を待ってから
+   * 単一 Canvas へ映像＋ズーム＋骨格を一括反映し、コマ送り時の一瞬ブレを防ぐ。
+   */
+  const seekWithAtomicPaint = (v: HTMLVideoElement, targetSec: number) => {
+    const rvfcVideo = v as VideoFrameCallbackVideo;
+    if (pendingSeekRvfcRef.current !== null && rvfcVideo.cancelVideoFrameCallback) {
+      try {
+        rvfcVideo.cancelVideoFrameCallback(pendingSeekRvfcRef.current);
+      } catch {
+        // 無視
+      }
+      pendingSeekRvfcRef.current = null;
+    }
+
+    const token = ++seekPaintTokenRef.current;
+    if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+      pendingSeekRvfcRef.current = rvfcVideo.requestVideoFrameCallback((_now, meta) => {
+        pendingSeekRvfcRef.current = null;
+        if (seekPaintTokenRef.current !== token || isBusyRef.current) return;
+        renderOverlayAtTime(meta.mediaTime);
+        setCurrentTimeSec(meta.mediaTime);
+      });
+    }
+    v.currentTime = targetSec;
+  };
+
   const stepFrame = (deltaSec: number) => {
     const v = videoRef.current;
     if (!v || isAnalyzing || isExporting) return;
@@ -798,8 +838,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           ? v.duration
           : durationSec;
     const next = Math.max(minSec, Math.min(maxSec, v.currentTime + deltaSec));
-    // シーク先の映像フレームが実際にデコードされた onSeeked で骨格・ズームを更新し、1フレームブレを防ぐ
-    v.currentTime = next;
+    seekWithAtomicPaint(v, next);
   };
 
   const seekTo = (sec: number) => {
@@ -812,7 +851,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
       setCurrentTimeSec(clamped);
       return;
     }
-    v.currentTime = clamped;
+    seekWithAtomicPaint(v, clamped);
   };
 
   /** ゲージのドラッグ／タップ時に再生を止めて指定時刻へ滑らかにスクラブする。 */
@@ -834,7 +873,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     <>
       <div className="card">
         <div className="card-title">
-          <span>1. スキー動画を選択</span>
+          <span>骨格推定</span>
           {videoUrl && (
             <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
               動画を変更
@@ -892,48 +931,63 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         : '動画上のスキーヤーをタップすると初期ロックオン位置を指定できます'
                     }
                   >
-                    <div ref={trackLayerRef} className="video-track-layer">
-                      <video
-                        key={videoUrl}
-                        ref={videoRef}
-                        src={videoUrl}
-                        playsInline
-                        muted
-                        preload="auto"
-                        onLoadedMetadata={handleLoadedMetadata}
-                        onTimeUpdate={(e) => {
-                          // 解析・書き出し中の高速シーク時、および rVFC 駆動中の再生時は重複更新を抑える
-                          if (isBusyRef.current) return;
-                          const v = e.currentTarget;
-                          if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
-                            v.pause();
-                            v.currentTime = endSec;
-                            renderOverlayAtTime(endSec);
-                            setCurrentTimeSec(endSec);
-                            setIsPlaying(false);
+                    <video
+                      key={videoUrl}
+                      ref={videoRef}
+                      src={videoUrl}
+                      className="video-decoder-backing"
+                      playsInline
+                      muted
+                      preload="auto"
+                      onLoadedMetadata={handleLoadedMetadata}
+                      onLoadedData={(e) => {
+                        if (isBusyRef.current) return;
+                        const t = e.currentTarget.currentTime;
+                        renderOverlayAtTime(t);
+                        setCurrentTimeSec(t);
+                      }}
+                      onTimeUpdate={(e) => {
+                        if (isBusyRef.current) return;
+                        const v = e.currentTarget;
+                        if (!v.paused && durationSec > 0 && v.currentTime >= endSec - 0.02) {
+                          v.pause();
+                          v.currentTime = endSec;
+                          setIsPlaying(false);
+                          return;
+                        }
+                        if (v.paused && !v.seeking) {
+                          renderOverlayAtTime(v.currentTime);
+                          setCurrentTimeSec(v.currentTime);
+                        }
+                      }}
+                      onSeeked={(e) => {
+                        if (isBusyRef.current) return;
+                        const t = e.currentTarget.currentTime;
+                        const tokenAtSeeked = seekPaintTokenRef.current;
+                        // rVFC が未発火（同一フレーム着地・非対応ブラウザ）の場合のみ 1 rAF 後に確定描画する
+                        window.requestAnimationFrame(() => {
+                          if (
+                            isPlayingRef.current ||
+                            isBusyRef.current ||
+                            seekPaintTokenRef.current !== tokenAtSeeked
+                          ) {
                             return;
                           }
-                          if (v.paused && !v.seeking) {
-                            renderOverlayAtTime(v.currentTime);
-                            setCurrentTimeSec(v.currentTime);
+                          if (Math.abs(lastMediaTimeRef.current - t) > 0.002) {
+                            renderOverlayAtTime(t);
+                            setCurrentTimeSec(t);
                           }
-                        }}
-                        onSeeked={(e) => {
-                          if (isBusyRef.current) return;
-                          const t = e.currentTarget.currentTime;
-                          renderOverlayAtTime(t);
-                          setCurrentTimeSec(t);
-                        }}
-                        onPlay={() => setIsPlaying(true)}
-                        onPause={() => setIsPlaying(false)}
-                        onEnded={() => setIsPlaying(false)}
-                      />
-                      <canvas ref={overlayCanvasRef} />
-                    </div>
+                        });
+                      }}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onEnded={() => setIsPlaying(false)}
+                    />
+                    <canvas ref={displayCanvasRef} className="video-composite-canvas" />
 
                     <canvas
                       ref={markupCanvasRef}
-                      className={drawTool !== 'none' ? 'interactive' : ''}
+                      className={`video-markup-canvas ${drawTool !== 'none' ? 'interactive' : ''}`}
                       onPointerDown={handleMarkupPointerDown}
                       onPointerMove={handleMarkupPointerMove}
                       onPointerUp={handleMarkupPointerUp}
@@ -956,7 +1010,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         [
                           ['inclination', `内傾 ${activeFrame.bodyInclinationDeg}°`],
                           ['angulation', `外向傾 ${activeFrame.angulationDeg}°`],
-                          ['shoulder', `肩角度 ${activeFrame.shoulderTiltDeg}°`],
+                          ['shoulder', `肩 ${activeFrame.shoulderTiltDeg}°`],
                           ['leftKnee', `左膝 ${activeFrame.leftKneeFlexionDeg}°`],
                           ['rightKnee', `右膝 ${activeFrame.rightKneeFlexionDeg}°`],
                         ] as ReadonlyArray<readonly [HighlightMetricKey, string]>
@@ -1388,7 +1442,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         <>
           <div className="card">
             <div className="card-title">
-              <span>2. フォーム解析サマリー</span>
+              <span>フォーム解析サマリー</span>
               <span className="muted">検出率 {currentRun.summary.detectionRatePct}%</span>
             </div>
             <div className="metrics-grid">
@@ -1439,7 +1493,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
           {currentRun.turns.length > 0 && (
             <div className="card">
               <div className="card-title">
-                <span>3. 検出ターン一覧（{currentRun.turns.length} ターン）</span>
+                <span>検出ターン一覧（{currentRun.turns.length} ターン）</span>
               </div>
               <div className="turn-grid">
                 {currentRun.turns.map((turn) => (
