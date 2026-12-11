@@ -173,6 +173,13 @@ select {
   font-size: 0.84rem;
 }
 
+/* 解析サマリー直下の所要時間の内訳（端末ごとの遅さの切り分け用） */
+.analysis-perf-note {
+  margin: -4px 0 10px;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;

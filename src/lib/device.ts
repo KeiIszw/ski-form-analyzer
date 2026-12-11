@@ -5,11 +5,25 @@
  * PC より厳しいため、端末種別に応じた安全な初期 FPS・既定トリミング長・最大解像度を提供する。
  */
 
-/** 実行中のブラウザがスマートフォン相当（狭幅画面またはタッチ主体・モバイル UA）かを判定する。 */
+/**
+ * iPad かを判定する。iPadOS 13 以降の Safari・Chrome は既定で Mac と同じ UA（Macintosh）を名乗るため、
+ * UA だけでは PC と区別できない。Mac にはタッチ点がないことを使い、Macintosh かつ maxTouchPoints > 1 を iPad とみなす。
+ */
+export function isIPadDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad/i.test(ua)) return true;
+  return /Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+/**
+ * 実行中のブラウザがスマートフォン・タブレット相当（狭幅画面またはタッチ主体・モバイル UA・iPad）かを判定する。
+ * iPad は画面が広くても RAM・CPU は iPhone と同程度かそれ以下（第7世代は 3GB）なので、同じ軽量設定で扱う。
+ */
 export function isMobileDevice(): boolean {
   if (typeof window === 'undefined') return false;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const mobileUa = /iPhone|iPod|Android.*Mobile|Windows Phone/i.test(ua);
+  const mobileUa = /iPhone|iPod|Android.*Mobile|Windows Phone/i.test(ua) || isIPadDevice();
   const coarsePointer =
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const narrowScreen = window.innerWidth <= 768;

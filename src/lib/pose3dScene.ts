@@ -113,6 +113,11 @@ export class Pose3DScene {
   private rafId = 0;
   private active = true;
   private interactive = true;
+  /**
+   * 次のフレームで描き直す必要があるか。静止中も毎フレーム描くと iPhone が発熱して
+   * 2D 解析や他の処理まで遅くなるため、姿勢・視点・大きさが変わった時だけ描く。
+   */
+  private needsRender = true;
   private lastW = 0;
   private lastH = 0;
   private pose: Vec3[] | null = null;
@@ -139,6 +144,10 @@ export class Pose3DScene {
     this.controls.target.set(0, -0.15, 0);
     this.camera.position.set(0, 0.3, CAMERA_DISTANCE);
     this.controls.update();
+    // ホイール・ピンチ等で OrbitControls が内部で視点を変えた時も描き直す
+    this.controls.addEventListener('change', () => {
+      this.needsRender = true;
+    });
 
     // 2. ライトと床
     this.scene.add(new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 1.6));
@@ -186,7 +195,10 @@ export class Pose3DScene {
       this.rafId = requestAnimationFrame(loop);
       if (!this.active) return;
       // 動画書き出し中（interactive=false）は慣性減衰で視点が動かないようカメラ更新を止める
-      if (this.interactive) this.controls.update();
+      // update() は慣性で視点が動いた時に true を返す
+      const moved = this.interactive ? this.controls.update() : false;
+      if (!moved && !this.needsRender) return;
+      this.needsRender = false;
       this.renderer.render(this.scene, this.camera);
       this.afterRender?.(el);
     };
@@ -203,13 +215,18 @@ export class Pose3DScene {
   /** 非表示のタブでは描画を止めて GPU を使わない。 */
   setActive(active: boolean): void {
     this.active = active;
-    if (active) this.resize();
+    if (active) {
+      this.resize();
+      this.needsRender = true;
+    }
   }
 
   /** 視点操作（回転・ズーム）と関節操作の可否。書き出し中やマークアップ描画中は視点を固定するため false にする。 */
   setInteractive(enabled: boolean): void {
     this.controls.enabled = enabled;
     this.interactive = enabled;
+    // 書き出し終了後は書き出し用の描画（renderNow）から通常表示へ戻す
+    if (enabled) this.needsRender = true;
   }
 
   /**
@@ -232,12 +249,14 @@ export class Pose3DScene {
     const d = new THREE.Vector3(...VIEW_PRESETS[preset].dir).normalize().multiplyScalar(CAMERA_DISTANCE);
     this.camera.position.copy(this.controls.target).add(d);
     this.controls.update();
+    this.needsRender = true;
   }
 
   /** 姿勢をメッシュへ反映する。pose が null なら人形を隠す。selected は強調表示する関節。 */
   setPose(pose: Vec3[] | null, selected: number | null = null): void {
     this.pose = pose;
     this.selected = selected;
+    this.needsRender = true;
     this.figure.visible = Boolean(pose);
     if (!pose) return;
     const v = pose.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
@@ -295,6 +314,7 @@ export class Pose3DScene {
     this.renderer.domElement.style.height = '100%';
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.needsRender = true;
   }
 
   /** キャンバス上のクライアント座標を正規化デバイス座標（-1〜1）へ変換する。 */

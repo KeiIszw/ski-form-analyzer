@@ -58,6 +58,9 @@ interface AnalyzeTabProps {
   seekRequest?: { timeSec: number; id: number } | null;
 }
 
+/** 動画選択からこの時間（ミリ秒）たっても長さが取れなければ、読み込みが止まったとみなして再読み込みボタンを出す。 */
+const VIDEO_LOAD_STALL_MS = 8000;
+
 /** HTMLVideoElement.requestVideoFrameCallback の標準型（未定義環境でも型安全に扱う）。 */
 type VideoFrameCallbackVideo = HTMLVideoElement & {
   requestVideoFrameCallback?: (
@@ -140,6 +143,14 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     null,
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  /**
+   * 動画の読み込み状態。メタデータ（長さ）が取れないとトリミング・解析ボタンが出せないため、
+   * 黒い画面のまま止まらないよう、失敗（error）と長時間の無応答（stalled）を利用者に示す。
+   */
+  const [videoLoadState, setVideoLoadState] = useState<'loading' | 'stalled' | 'error' | 'ready'>('loading');
+  const [videoLoadDetail, setVideoLoadDetail] = useState('');
+  /** この動画でメタデータを反映済みか。loadedmetadata 以外の代替イベントで二重にトリミングを初期化しないため。 */
+  const metadataAppliedRef = useRef(false);
 
   const isAnyFullscreen = isFullscreen || isPseudoFullscreen;
   isBusyRef.current = isAnalyzing || isExporting;
@@ -168,7 +179,20 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setAngleBuffer([]);
     setDrawTool('none');
     setErrorMsg(null);
+    setVideoLoadState('loading');
+    setVideoLoadDetail('');
+    metadataAppliedRef.current = false;
   }, [videoUrl]);
+
+  // 一定時間たっても動画の長さが取れなければ、再読み込みボタンを出す。
+  // iPad の低電力モード等で preload が効かず読み込みが始まらない場合や、デコードが進まない場合に備える。
+  useEffect(() => {
+    if (!videoUrl || videoLoadState !== 'loading') return;
+    const timer = window.setTimeout(() => {
+      if (!metadataAppliedRef.current) setVideoLoadState('stalled');
+    }, VIDEO_LOAD_STALL_MS);
+    return () => window.clearTimeout(timer);
+  }, [videoUrl, videoLoadState]);
 
   // ツールを操作モードへ戻した際は未確定の角度点入力を破棄する
   useEffect(() => {
@@ -492,7 +516,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
-    if (!v || !Number.isFinite(v.duration)) return;
+    // 一部の動画は loadedmetadata の時点で長さが Infinity/NaN のままで、後の durationchange で確定する
+    if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+    if (metadataAppliedRef.current) return;
+    metadataAppliedRef.current = true;
+    setVideoLoadState('ready');
     const dur = Math.round(v.duration * 10) / 10;
     setDurationSec(dur);
     if (v.videoWidth > 0 && v.videoHeight > 0) {
@@ -501,6 +529,40 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setStartSec(0);
     setEndSec(Math.min(dur, deviceProfile.recommendedMaxRangeSec));
     v.playbackRate = playbackRate;
+  };
+
+  /** <video> の読み込み失敗を、原因の手がかり（MediaError のコード）付きで表示する。 */
+  const handleVideoError = () => {
+    const err = videoRef.current?.error;
+    if (!err) return;
+    const reason =
+      err.code === 4
+        ? 'この端末のブラウザが対応していない形式です'
+        : err.code === 3
+          ? '動画のデコードに失敗しました'
+          : err.code === 2
+            ? '動画ファイルの読み込みに失敗しました'
+            : '読み込みが中断されました';
+    setVideoLoadDetail(`${reason}（MediaError ${err.code}${err.message ? `: ${err.message}` : ''}）`);
+    setVideoLoadState('error');
+  };
+
+  /**
+   * タップで動画を読み込み直す。タップ操作の中で load() と無音再生→一時停止を行うと、
+   * 自動の先読みが止められている端末（低電力モードの iPad 等）でも読み込みが始まる。
+   * 再試行ではメディアフラグメント（#t=0.001）を外した素の Blob URL を使う。
+   */
+  const handleRetryVideoLoad = () => {
+    const v = videoRef.current;
+    if (!v || !videoUrl) return;
+    setVideoLoadState('loading');
+    setVideoLoadDetail('');
+    v.src = videoUrl;
+    v.load();
+    const playPromise = v.play();
+    if (playPromise) {
+      playPromise.then(() => v.pause()).catch(() => undefined);
+    }
   };
 
   /** スキーヤー指定モード中にタップ／ドラッグ位置を正規化ロックオン座標へ反映する。 */
@@ -1052,7 +1114,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                       muted
                       preload="auto"
                       onLoadedMetadata={handleLoadedMetadata}
+                      onDurationChange={handleLoadedMetadata}
+                      onCanPlay={handleLoadedMetadata}
+                      onError={handleVideoError}
                       onLoadedData={(e) => {
+                        handleLoadedMetadata();
                         if (isBusyRef.current) return;
                         const t = e.currentTarget.currentTime;
                         renderOverlayAtTime(t);
@@ -1498,6 +1564,34 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               </div>
             )}
 
+            {durationSec === 0 && videoLoadState !== 'ready' && (
+              <div className="trim-block">
+                {videoLoadState === 'loading' ? (
+                  <div className="muted">動画を読み込み中…</div>
+                ) : (
+                  <div className="error-banner">
+                    <div>
+                      {videoLoadState === 'error'
+                        ? `動画を読み込めませんでした。${videoLoadDetail}`
+                        : '動画の読み込みが進みません。'}
+                    </div>
+                    <div style={{ marginTop: 6 }}>
+                      4K・60fps や HDR（HEVC 10bit）の動画は、古い iPad などでは読み込めないことがあります。
+                      写真アプリで 1080p に書き出し直した動画や、カメラ設定の「互換性優先」で撮った動画もお試しください。
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ marginTop: 10 }}
+                      onClick={handleRetryVideoLoad}
+                    >
+                      動画を読み込み直す
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {durationSec > 0 && (
               <div className="trim-block">
                 <TrimRangeBar
@@ -1605,6 +1699,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               <span>フォーム解析サマリー</span>
               <span className="muted">検出率 {currentRun.summary.detectionRatePct}%</span>
             </div>
+            {currentRun.perf && (
+              <div className="muted analysis-perf-note">
+                解析 {currentRun.perf.totalSec.toFixed(1)} 秒（{currentRun.perf.frameCount} コマ、1コマあたり
+                動画の読み出し待ち {Math.round(currentRun.perf.avgFrameReadMs)} ms ・ AI 推論{' '}
+                {Math.round(currentRun.perf.avgInferMs)} ms、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒）
+              </div>
+            )}
             <div className="metrics-grid">
               <div className="metric-box">
                 <div className="metric-label">ターン数</div>
