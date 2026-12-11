@@ -102,7 +102,6 @@ npx wrangler login
 
 ローカル開発時は `VITE_MODEL_BASE_URL` を未設定のままにすると、`public/models/` から自動で読み込まれます（`.env.example` 参照）。
 
-## ライセンス・サードパーティ表記
+## License
 
-- 本リポジトリのソースコードは **[MIT License](./LICENSE)** のもとで公開しています。
-- 利用しているライブラリ（React / ONNX Runtime Web / Vite 等）および外部取得する AI モデル（DEIMv2-N / RTMPose-M / ViTPose-Base、いずれも Apache License 2.0 系）の著作権・ライセンス表記およびデータセット利用上の注意事項は **[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)** および [public/models/ATTRIBUTION.md](./public/models/ATTRIBUTION.md) をご参照ください。
+MIT（[LICENSE](./LICENSE)）
