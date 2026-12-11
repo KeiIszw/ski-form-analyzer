@@ -52,6 +52,8 @@ interface AnalyzeTabProps {
   currentRun: AnalyzedRun | null;
   /** 解析完了時のコールバック。 */
   onRunAnalyzed: (run: AnalyzedRun) => void;
+  /** 再生位置（秒）が変わった時のコールバック（3D タブの表示コマ同期用）。 */
+  onTimeChange?: (timeSec: number) => void;
 }
 
 /** HTMLVideoElement.requestVideoFrameCallback の標準型（未定義環境でも型安全に扱う）。 */
@@ -72,6 +74,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   onSelectVideo,
   currentRun,
   onRunAnalyzed,
+  onTimeChange,
 }) => {
   const deviceProfile = useMemo(() => getDevicePerformanceProfile(), []);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -96,6 +99,9 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   const [durationSec, setDurationSec] = useState(0);
   const [videoAspect, setVideoAspect] = useState<{ width: number; height: number } | null>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  useEffect(() => {
+    onTimeChange?.(currentTimeSec);
+  }, [currentTimeSec, onTimeChange]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(0.5);
   const [showSkeleton, setShowSkeleton] = useState(true);

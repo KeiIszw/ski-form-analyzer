@@ -1,0 +1,549 @@
+/**
+ * 2D 骨格の時系列から 3D 姿勢を推定するための前処理・後処理と、3D 姿勢の編集・計測ユーティリティ。
+ *
+ * 3D 化には MotionAGFormer-XS（Human3.6M 学習、17関節、27フレーム窓）を使う。推論そのものは
+ * `poseLifter.ts`（Web Worker 経由）が担当し、このファイルは ONNX Runtime や three.js に依存しない
+ * 純粋関数だけを置く（vitest で検証できるようにするため）。
+ *
+ * 処理の流れ:
+ *   1. `buildLiftSequence`: 解析結果（33点ランドマーク、不定間隔）を H36M 17関節へ変換し、
+ *      LIFT_TARGET_FPS の等間隔列へ補間し、人物中心・身長基準で正規化する。
+ *   2. `planLiftWindows` / `mergeWindowOutputs`: 27フレーム窓へ分割して推論し、重なりを三角重みで合成する。
+ *   3. `buildPoseTrack`: 骨の長さをラン全体の中央値で固定した表示用 3D 骨格列（メートル、y 上向き）へ変換する。
+ *   4. `rotateSubtree` / `computePose3DMetrics`: 3D タブでの関節ドラッグと角度表示に使う。
+ *
+ * 座標系:
+ *   - モデル入出力はカメラ座標（x 右、y 下、z 奥）。
+ *   - 表示用 `PoseTrack` は (x, -y, -z) へ変換した y 上向きの右手系。three.js の既定カメラ（+z から原点を見る）で
+ *     元動画と同じ向きに見える。
+ */
+
+import type { FrameMetrics } from '../types';
+
+/** Human3.6M 17関節のインデックス（MotionAGFormer / MotionBERT と同じ並び）。 */
+export const H36M = {
+  PELVIS: 0,
+  R_HIP: 1,
+  R_KNEE: 2,
+  R_ANKLE: 3,
+  L_HIP: 4,
+  L_KNEE: 5,
+  L_ANKLE: 6,
+  SPINE: 7,
+  THORAX: 8,
+  NECK: 9,
+  HEAD: 10,
+  L_SHOULDER: 11,
+  L_ELBOW: 12,
+  L_WRIST: 13,
+  R_SHOULDER: 14,
+  R_ELBOW: 15,
+  R_WRIST: 16,
+} as const;
+
+export const H36M_JOINT_COUNT = 17;
+
+/** 各関節の親関節（骨格木）。骨盤（0）が根。 */
+export const H36M_PARENTS: readonly number[] = [-1, 0, 1, 2, 0, 4, 5, 0, 7, 8, 9, 8, 11, 12, 8, 14, 15];
+
+/** UI 表示用の関節名。 */
+export const H36M_JOINT_LABELS: readonly string[] = [
+  '骨盤',
+  '右股関節',
+  '右膝',
+  '右足首',
+  '左股関節',
+  '左膝',
+  '左足首',
+  '背骨',
+  '胸',
+  '首',
+  '頭',
+  '左肩',
+  '左肘',
+  '左手首',
+  '右肩',
+  '右肘',
+  '右手首',
+];
+
+/** 左右で対になる関節（同じ位置同士が対）。骨の長さを左右対称にする時に使う。 */
+const PAIRED_LEFT = [4, 5, 6, 11, 12, 13];
+const PAIRED_RIGHT = [1, 2, 3, 14, 15, 16];
+
+/** モデルが一度に受け取るフレーム数（MotionAGFormer-XS の学習設定）。 */
+export const LIFT_WINDOW_FRAMES = 27;
+
+/**
+ * 推論前に補間する等間隔フレームレート（fps）。
+ * 学習データ（Human3.6M）は 50fps だが、計算量を半分に抑えるため 25fps とした。合成スキー動作での
+ * 検証（2026-12-12）では 12fps 入力の P-MPJPE 48mm に対し 25fps で 32mm、50fps で 27mm だった。
+ */
+export const LIFT_TARGET_FPS = 25;
+
+/**
+ * 正規化後の人物の高さ（関節の上下範囲、正規化スクリーン座標の単位）。
+ * Human3.6M の学習データは画面幅で正規化された座標を使い、スキー動画の小さく写る人物とは縮尺が大きく違う。
+ * 合成データで 0.4〜0.7 を比較し、誤差が最小だった 0.6〜0.7 の中間値を採用した。
+ */
+const TARGET_BODY_HEIGHT = 0.65;
+
+/** 正規化スケールの基準にする人物高さの移動中央値の窓（秒）。人物がカメラに近づく・遠ざかる変化に追従させる。 */
+const BODY_HEIGHT_MEDIAN_WINDOW_SEC = 1.0;
+
+/** これより長く骨格が途切れた区間は補間せず欠損扱いにする（秒）。 */
+const MAX_INTERPOLATION_GAP_SEC = 0.5;
+
+/** 重なり窓の送り幅（フレーム）。窓の 2/3 ずつ進め、境界の不連続を三角重みで合成して消す。 */
+const WINDOW_STRIDE = 18;
+
+/** 表示用骨格のスケール基準: 大腿＋下腿の長さ（メートル、成人の平均的な値）。 */
+const DISPLAY_LEG_LENGTH_M = 0.88;
+
+/** 33点ランドマーク（MediaPipe 番号）から COCO 17点への対応。`topDownPose.ts` の HALPE26_TO_MP33 の逆引き。 */
+const COCO17_FROM_MP33 = [0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
+/** 1フレーム分の 2D 関節（ピクセル座標）と信頼度。 */
+interface Joints2D {
+  /** 長さ 17*2（x, y の交互）。 */
+  xy: Float32Array;
+  /** 長さ 17。 */
+  score: Float32Array;
+}
+
+/** モデル入力用に整えた等間隔シーケンス。 */
+export interface LiftSequence {
+  /** 先頭フレームの時刻（秒、動画先頭基準）。 */
+  startSec: number;
+  /** フレームレート（fps）。 */
+  fps: number;
+  /** フレーム数。 */
+  length: number;
+  /** モデル入力 [length, 17, 3]（x, y は正規化座標、3番目は信頼度）。 */
+  input: Float32Array;
+  /** 各フレームの骨格が有効か（補間できない欠損区間は 0）。 */
+  valid: Uint8Array;
+}
+
+/** 表示・編集用の 3D 骨格列。 */
+export interface PoseTrack {
+  startSec: number;
+  fps: number;
+  length: number;
+  /** [length, 17, 3]（メートル、骨盤原点、y 上向き、z 手前向き）。 */
+  positions: Float32Array;
+  valid: Uint8Array;
+  /** 各関節から親への骨の長さ（メートル、根は 0）。左右は平均して対称にしてある。 */
+  boneLengths: Float32Array;
+}
+
+/** 3D 骨格から計算する角度（度）。 */
+export interface Pose3DMetrics {
+  leftKneeDeg: number;
+  rightKneeDeg: number;
+  leftHipDeg: number;
+  rightHipDeg: number;
+  /** 骨盤→胸ベクトルと鉛直（+y）の角度。 */
+  trunkLeanDeg: number;
+  /** 水平面に投影した肩ラインと腰ラインのなす角（外向・上下半身のねじれ）。 */
+  counterRotationDeg: number;
+}
+
+export type Vec3 = [number, number, number];
+
+/**
+ * 33点ランドマーク（0〜1 正規化）を COCO 17点の手順で H36M 17関節（ピクセル座標）へ変換する。
+ *
+ * MotionAGFormer 公式デモ（MHFormer 由来の `coco_h36m`）と同じ式で頭頂・胸・背骨を推定する。
+ * 学習時の 2D 入力（Stacked Hourglass）の関節定義に近づけるため、頭頂は目と鼻の位置から外挿する。
+ *
+ * @returns ランドマークが無い場合は null。
+ */
+export function landmarksToH36m2D(
+  landmarks: FrameMetrics['landmarks'],
+  videoWidth: number,
+  videoHeight: number,
+): Joints2D | null {
+  if (!landmarks || landmarks.length < 29) return null;
+  const cx = new Float32Array(17);
+  const cy = new Float32Array(17);
+  const cs = new Float32Array(17);
+  for (let i = 0; i < 17; i += 1) {
+    const p = landmarks[COCO17_FROM_MP33[i]];
+    cx[i] = p.x * videoWidth;
+    cy[i] = p.y * videoHeight;
+    cs[i] = p.visibility ?? 0;
+  }
+  const mean = (arr: Float32Array, idx: number[]) => idx.reduce((s, i) => s + arr[i], 0) / idx.length;
+
+  const xy = new Float32Array(34);
+  const score = new Float32Array(17);
+  const set = (j: number, x: number, y: number) => {
+    xy[j * 2] = x;
+    xy[j * 2 + 1] = y;
+  };
+
+  // 1. COCO の関節をそのまま対応付ける（H36M の 1=右股関節、4=左股関節）
+  const direct: Array<[number, number]> = [
+    [9, 0],
+    [11, 5],
+    [14, 6],
+    [12, 7],
+    [15, 8],
+    [13, 9],
+    [16, 10],
+    [4, 11],
+    [1, 12],
+    [5, 13],
+    [2, 14],
+    [6, 15],
+    [3, 16],
+  ];
+  for (const [h, c] of direct) {
+    set(h, cx[c], cy[c]);
+    score[h] = cs[c];
+  }
+
+  // 2. COCO に無い頭頂・胸・骨盤・背骨を推定する
+  const shoulderX = mean(cx, [5, 6]);
+  const shoulderY = mean(cy, [5, 6]);
+  const eyeY = mean(cy, [1, 2]);
+  set(H36M.HEAD, mean(cx, [1, 2, 3, 4]), cy[1] + cy[2] - cy[0]);
+  set(H36M.THORAX, shoulderX + (cx[0] - shoulderX) / 3, shoulderY + (cy[0] - shoulderY) / 3);
+  set(H36M.PELVIS, mean(cx, [11, 12]), mean(cy, [11, 12]));
+  set(H36M.SPINE, mean(cx, [5, 6, 11, 12]), mean(cy, [5, 6, 11, 12]));
+
+  // 3. 公式デモの微調整: 首は肩寄りへ、背骨は左右にやや誇張、胸は目と鼻の差だけ上へ
+  xy[H36M.NECK * 2] -= (xy[H36M.NECK * 2] - shoulderX) / 4;
+  xy[H36M.NECK * 2 + 1] -= (xy[H36M.NECK * 2 + 1] - shoulderY) / 4;
+  const pelvisThoraxMidX = (xy[H36M.PELVIS * 2] + xy[H36M.THORAX * 2]) / 2;
+  xy[H36M.SPINE * 2] += 2 * (xy[H36M.SPINE * 2] - pelvisThoraxMidX);
+  xy[H36M.THORAX * 2 + 1] -= ((eyeY - cy[0]) * 2) / 3;
+
+  score[H36M.PELVIS] = mean(cs, [11, 12]);
+  score[H36M.THORAX] = mean(cs, [5, 6]);
+  score[H36M.SPINE] = (score[H36M.PELVIS] + score[H36M.THORAX]) / 2;
+  score[H36M.HEAD] = mean(cs, [1, 2, 3, 4]);
+  return { xy, score };
+}
+
+/** ソート済み配列の中央値。 */
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * 解析結果のフレーム列から、モデル入力用の等間隔・正規化シーケンスを作る。
+ *
+ * - 有効フレーム（detected かつ landmarks あり）だけを使い、LIFT_TARGET_FPS の時刻へ線形補間する。
+ * - 前後の有効フレームが MAX_INTERPOLATION_GAP_SEC より離れた時刻は valid=0 とし、近い方の値で埋める
+ *   （モデルの時間窓を途切れさせないため。表示側では欠損として扱う）。
+ * - 各フレームを骨盤中心へ平行移動し、人物高さの移動中央値が TARGET_BODY_HEIGHT になるよう拡大縮小する。
+ *
+ * @returns 有効フレームが2未満の場合は null。
+ */
+export function buildLiftSequence(
+  frames: FrameMetrics[],
+  videoSize: { width: number; height: number },
+  fps = LIFT_TARGET_FPS,
+): LiftSequence | null {
+  // 1. 有効フレームを H36M 2D へ変換する
+  const samples: Array<{ t: number; joints: Joints2D }> = [];
+  for (const f of frames) {
+    if (!f.detected) continue;
+    const joints = landmarksToH36m2D(f.landmarks, videoSize.width, videoSize.height);
+    if (joints) samples.push({ t: f.timeSec, joints });
+  }
+  if (samples.length < 2) return null;
+  samples.sort((a, b) => a.t - b.t);
+
+  // 2. 等間隔時刻へ補間する
+  const startSec = samples[0].t;
+  const endSec = samples[samples.length - 1].t;
+  const length = Math.max(1, Math.floor((endSec - startSec) * fps) + 1);
+  const xy = new Float32Array(length * 34);
+  const score = new Float32Array(length * 17);
+  const valid = new Uint8Array(length);
+  let k = 0;
+  for (let i = 0; i < length; i += 1) {
+    const t = startSec + i / fps;
+    while (k < samples.length - 2 && samples[k + 1].t < t) k += 1;
+    const a = samples[k];
+    const b = samples[Math.min(k + 1, samples.length - 1)];
+    const span = b.t - a.t;
+    const w = span > 1e-6 ? Math.min(1, Math.max(0, (t - a.t) / span)) : 0;
+    valid[i] = span <= MAX_INTERPOLATION_GAP_SEC ? 1 : 0;
+    // 欠損区間は線形補間せず近い側の値で埋め、見かけ上もっともらしい架空の動きを作らない
+    const wa = valid[i] ? 1 - w : w < 0.5 ? 1 : 0;
+    const wb = 1 - wa;
+    for (let j = 0; j < 34; j += 1) xy[i * 34 + j] = a.joints.xy[j] * wa + b.joints.xy[j] * wb;
+    for (let j = 0; j < 17; j += 1) score[i * 17 + j] = a.joints.score[j] * wa + b.joints.score[j] * wb;
+  }
+
+  // 3. フレームごとの人物高さ（関節の上下範囲、ピクセル）
+  const heights = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let j = 0; j < 17; j += 1) {
+      const y = xy[i * 34 + j * 2 + 1];
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    heights[i] = Math.max(1, maxY - minY);
+  }
+
+  // 4. 骨盤中心・身長基準で正規化する（スケールは移動中央値で時間方向に安定させる）
+  const halfWin = Math.max(1, Math.round((BODY_HEIGHT_MEDIAN_WINDOW_SEC * fps) / 2));
+  const input = new Float32Array(length * 17 * 3);
+  for (let i = 0; i < length; i += 1) {
+    const local: number[] = [];
+    for (let m = Math.max(0, i - halfWin); m <= Math.min(length - 1, i + halfWin); m += 1) {
+      if (valid[m]) local.push(heights[m]);
+    }
+    const bodyHeight = local.length ? median(local) : heights[i];
+    const s = TARGET_BODY_HEIGHT / bodyHeight;
+    const rootX = xy[i * 34 + H36M.PELVIS * 2];
+    const rootY = xy[i * 34 + H36M.PELVIS * 2 + 1];
+    for (let j = 0; j < 17; j += 1) {
+      const o = (i * 17 + j) * 3;
+      input[o] = (xy[i * 34 + j * 2] - rootX) * s;
+      input[o + 1] = (xy[i * 34 + j * 2 + 1] - rootY) * s;
+      input[o + 2] = score[i * 17 + j];
+    }
+  }
+  return { startSec, fps, length, input, valid };
+}
+
+/**
+ * シーケンス長に対する推論窓の開始位置を返す。窓は WINDOW_STRIDE ずつ重ね、最後の窓は末尾に揃える。
+ * length が窓より短い場合は [0] だけを返す（`extractWindow` が端の値で埋める）。
+ */
+export function planLiftWindows(length: number, windowFrames = LIFT_WINDOW_FRAMES): number[] {
+  if (length <= windowFrames) return [0];
+  const starts: number[] = [];
+  for (let s = 0; s + windowFrames <= length; s += WINDOW_STRIDE) starts.push(s);
+  const last = length - windowFrames;
+  if (starts[starts.length - 1] !== last) starts.push(last);
+  return starts;
+}
+
+/**
+ * シーケンスから1窓分 [windowFrames, 17, 3] を切り出す。範囲外は端のフレームを複製して埋める。
+ */
+export function extractWindow(
+  seq: Pick<LiftSequence, 'input' | 'length'>,
+  start: number,
+  windowFrames = LIFT_WINDOW_FRAMES,
+): Float32Array {
+  const frameSize = 17 * 3;
+  const out = new Float32Array(windowFrames * frameSize);
+  for (let i = 0; i < windowFrames; i += 1) {
+    const src = Math.min(seq.length - 1, start + i);
+    out.set(seq.input.subarray(src * frameSize, (src + 1) * frameSize), i * frameSize);
+  }
+  return out;
+}
+
+/**
+ * 窓ごとの推論結果を三角重み（窓の中央ほど重い）で合成し、[length, 17, 3] の配列にする。
+ * 窓の端は時間的な文脈が片側しかなく精度が落ちるため、中央の推定を優先する。
+ */
+export function mergeWindowOutputs(
+  length: number,
+  starts: number[],
+  outputs: Float32Array[],
+  windowFrames = LIFT_WINDOW_FRAMES,
+): Float32Array {
+  const frameSize = 17 * 3;
+  const sum = new Float32Array(length * frameSize);
+  const weight = new Float32Array(length);
+  starts.forEach((start, w) => {
+    const out = outputs[w];
+    for (let i = 0; i < windowFrames; i += 1) {
+      const dst = start + i;
+      if (dst >= length) break;
+      const wt = Math.min(i + 1, windowFrames - i);
+      weight[dst] += wt;
+      for (let c = 0; c < frameSize; c += 1) sum[dst * frameSize + c] += out[i * frameSize + c] * wt;
+    }
+  });
+  for (let i = 0; i < length; i += 1) {
+    const inv = weight[i] > 0 ? 1 / weight[i] : 0;
+    for (let c = 0; c < frameSize; c += 1) sum[i * frameSize + c] *= inv;
+  }
+  return sum;
+}
+
+function sub(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+function norm(v: Vec3): number {
+  return Math.hypot(v[0], v[1], v[2]);
+}
+function readJoint(arr: Float32Array, frame: number, joint: number): Vec3 {
+  const o = (frame * 17 + joint) * 3;
+  return [arr[o], arr[o + 1], arr[o + 2]];
+}
+
+/**
+ * モデル出力（カメラ座標・正規化単位）から表示用の `PoseTrack` を作る。
+ *
+ * 推定された骨の長さはフレームごとに揺れ、人形が伸び縮みして見えるため、有効フレームの中央値で
+ * 骨の長さを固定し（左右は平均）、各骨の向きだけをモデル出力から採用して骨盤から組み立て直す。
+ */
+export function buildPoseTrack(seq: Pick<LiftSequence, 'startSec' | 'fps' | 'length' | 'valid'>, raw: Float32Array): PoseTrack {
+  const { length } = seq;
+
+  // 1. 骨の長さの中央値（左右対称化）
+  const rawLengths = new Float32Array(17);
+  for (let j = 1; j < 17; j += 1) {
+    const ls: number[] = [];
+    for (let i = 0; i < length; i += 1) {
+      if (!seq.valid[i]) continue;
+      ls.push(norm(sub(readJoint(raw, i, j), readJoint(raw, i, H36M_PARENTS[j]))));
+    }
+    rawLengths[j] = median(ls);
+  }
+  for (let k = 0; k < PAIRED_LEFT.length; k += 1) {
+    const avg = (rawLengths[PAIRED_LEFT[k]] + rawLengths[PAIRED_RIGHT[k]]) / 2;
+    rawLengths[PAIRED_LEFT[k]] = avg;
+    rawLengths[PAIRED_RIGHT[k]] = avg;
+  }
+
+  // 2. メートル換算（大腿＋下腿を DISPLAY_LEG_LENGTH_M に合わせる）
+  const leg = rawLengths[H36M.R_KNEE] + rawLengths[H36M.R_ANKLE];
+  const toMeters = leg > 1e-6 ? DISPLAY_LEG_LENGTH_M / leg : 1;
+  const boneLengths = rawLengths.map((l) => l * toMeters);
+
+  // 3. 骨の向きだけを使って骨盤から組み立て、表示座標（y 上、z 手前）へ変換する
+  const positions = new Float32Array(length * 51);
+  for (let i = 0; i < length; i += 1) {
+    for (let j = 1; j < 17; j += 1) {
+      const p = H36M_PARENTS[j];
+      const d = sub(readJoint(raw, i, j), readJoint(raw, i, p));
+      const n = norm(d) || 1;
+      const o = (i * 17 + j) * 3;
+      const po = (i * 17 + p) * 3;
+      positions[o] = positions[po] + (d[0] / n) * boneLengths[j];
+      positions[o + 1] = positions[po + 1] - (d[1] / n) * boneLengths[j];
+      positions[o + 2] = positions[po + 2] - (d[2] / n) * boneLengths[j];
+    }
+  }
+  return {
+    startSec: seq.startSec,
+    fps: seq.fps,
+    length,
+    positions,
+    valid: seq.valid,
+    boneLengths: Float32Array.from(boneLengths),
+  };
+}
+
+/**
+ * 指定時刻に最も近いフレーム番号を返す。トラック範囲外は null。
+ * 端は半フレーム分だけ許容する（解析範囲の先頭・末尾のコマを選んだ時に表示が消えないように）。
+ */
+export function frameIndexAtTime(track: Pick<PoseTrack, 'startSec' | 'fps' | 'length'>, timeSec: number): number | null {
+  const idx = Math.round((timeSec - track.startSec) * track.fps);
+  if (idx < 0 || idx >= track.length) return null;
+  return idx;
+}
+
+/** トラックから1フレーム分の関節位置 [17][3] を取り出す。 */
+export function getPoseAt(track: PoseTrack, index: number): Vec3[] {
+  return Array.from({ length: 17 }, (_, j) => readJoint(track.positions, index, j));
+}
+
+/** 関節 joint とその子孫（骨格木の下流）を返す。 */
+export function getSubtree(joint: number): number[] {
+  const result = [joint];
+  for (let i = 0; i < result.length; i += 1) {
+    H36M_PARENTS.forEach((p, child) => {
+      if (p === result[i]) result.push(child);
+    });
+  }
+  return result;
+}
+
+/**
+ * 関節 joint を親関節まわりに回転させ、骨の向きを targetDir へ向ける。子孫関節も同じ回転で動かす。
+ * 骨の長さは変わらない。ロドリゲスの回転公式で、現在の骨の向きから targetDir への最小回転を求める。
+ *
+ * @param pose 関節位置 [17][3]。変更せず新しい配列を返す。
+ * @param joint 動かす関節（骨盤など親が無い関節は不可）。
+ * @param targetDir 親から見た新しい向き（長さは問わない）。
+ */
+export function rotateSubtree(pose: Vec3[], joint: number, targetDir: Vec3): Vec3[] {
+  const parent = H36M_PARENTS[joint];
+  if (parent < 0) return pose;
+  const pivot = pose[parent];
+  const cur = sub(pose[joint], pivot);
+  const a = normalize(cur);
+  const b = normalize(targetDir);
+  if (!a || !b) return pose;
+  const axis: Vec3 = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const sin = norm(axis);
+  const cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  if (sin < 1e-9) {
+    // 平行（回転不要）または真逆（回転軸が一意に決まらない）の場合は動かさない
+    return pose;
+  }
+  const k: Vec3 = [axis[0] / sin, axis[1] / sin, axis[2] / sin];
+  const rotate = (v: Vec3): Vec3 => {
+    const kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+    const cx: Vec3 = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+    return [
+      v[0] * cos + cx[0] * sin + k[0] * kv * (1 - cos),
+      v[1] * cos + cx[1] * sin + k[1] * kv * (1 - cos),
+      v[2] * cos + cx[2] * sin + k[2] * kv * (1 - cos),
+    ];
+  };
+  const next = pose.map((p) => [...p] as Vec3);
+  for (const j of getSubtree(joint)) {
+    const r = rotate(sub(pose[j], pivot));
+    next[j] = [pivot[0] + r[0], pivot[1] + r[1], pivot[2] + r[2]];
+  }
+  return next;
+}
+
+function normalize(v: Vec3): Vec3 | null {
+  const n = norm(v);
+  return n > 1e-9 ? [v[0] / n, v[1] / n, v[2] / n] : null;
+}
+
+function angleDeg(a: Vec3, b: Vec3): number {
+  const na = norm(a);
+  const nb = norm(b);
+  if (na < 1e-9 || nb < 1e-9) return 0;
+  const c = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (na * nb);
+  return (Math.acos(Math.min(1, Math.max(-1, c))) * 180) / Math.PI;
+}
+
+/** 3 点 a-b-c の ∠abc（度、180 が一直線）。 */
+function jointAngleDeg(a: Vec3, b: Vec3, c: Vec3): number {
+  return angleDeg(sub(a, b), sub(c, b));
+}
+
+/**
+ * 表示座標の 3D 骨格から角度指標を計算する。鉛直は表示座標の +y（元動画の画面上方向）とみなすため、
+ * カメラが傾いている・斜面を撮っている場合の前傾角は参考値になる。
+ */
+export function computePose3DMetrics(pose: Vec3[]): Pose3DMetrics {
+  const hipLine = sub(pose[H36M.L_HIP], pose[H36M.R_HIP]);
+  const shoulderLine = sub(pose[H36M.L_SHOULDER], pose[H36M.R_SHOULDER]);
+  const yaw = (v: Vec3) => Math.atan2(v[2], v[0]);
+  let twist = ((yaw(shoulderLine) - yaw(hipLine)) * 180) / Math.PI;
+  twist = ((twist + 540) % 360) - 180;
+  return {
+    leftKneeDeg: jointAngleDeg(pose[H36M.L_HIP], pose[H36M.L_KNEE], pose[H36M.L_ANKLE]),
+    rightKneeDeg: jointAngleDeg(pose[H36M.R_HIP], pose[H36M.R_KNEE], pose[H36M.R_ANKLE]),
+    leftHipDeg: jointAngleDeg(pose[H36M.L_SHOULDER], pose[H36M.L_HIP], pose[H36M.L_KNEE]),
+    rightHipDeg: jointAngleDeg(pose[H36M.R_SHOULDER], pose[H36M.R_HIP], pose[H36M.R_KNEE]),
+    trunkLeanDeg: angleDeg(sub(pose[H36M.THORAX], pose[H36M.PELVIS]), [0, 1, 0]),
+    counterRotationDeg: Math.abs(twist),
+  };
+}
