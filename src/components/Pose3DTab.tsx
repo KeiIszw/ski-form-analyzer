@@ -101,6 +101,12 @@ const PICK_RADIUS = 0.09;
  */
 const FIXED_JOINTS = new Set<number>([H36M.PELVIS, H36M.R_HIP, H36M.L_HIP]);
 
+/**
+ * タップしても選択できない関節。首・頭は動かす機会が少なく、判定球が胸のすぐ上で重なって
+ * 胸を掴もうとした時に誤って選ばれやすいため、判定の対象から外す（関節球も表示しない）。
+ */
+const UNPICKABLE_JOINTS = new Set<number>([H36M.NECK, H36M.HEAD]);
+
 /** スライダーを連続で動かした時、解析タブへのシーク要求をまとめる待ち時間（ミリ秒）。最後の位置だけを送る。 */
 const SYNC_DEBOUNCE_MS = 120;
 
@@ -187,7 +193,7 @@ function createScene(container: HTMLDivElement): SceneHandles {
   const pickMeshes: THREE.Mesh[] = [];
   for (let j = 0; j < H36M_JOINT_COUNT; j += 1) {
     const mesh = new THREE.Mesh(jointGeom, new THREE.MeshStandardMaterial({ color: COLOR_JOINT, roughness: 0.4 }));
-    mesh.visible = j !== H36M.HEAD;
+    mesh.visible = !UNPICKABLE_JOINTS.has(j);
     figure.add(mesh);
     jointMeshes.push(mesh);
     const pick = new THREE.Mesh(pickGeom, pickMat);
@@ -410,7 +416,8 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
       const current = poseRef.current;
       if (!current || !handles.figure.visible) return;
       raycaster.setFromCamera(toNdc(ev, el), camera);
-      const hits = raycaster.intersectObjects(handles.pickMeshes, false);
+      const targets = handles.pickMeshes.filter((m) => !UNPICKABLE_JOINTS.has(m.userData.joint as number));
+      const hits = raycaster.intersectObjects(targets, false);
       if (hits.length === 0) return;
       // 複数の判定球が重なる場合は、カメラに近い順で最初の「動かせる関節」を優先する
       const hit = hits.find((h) => !FIXED_JOINTS.has(h.object.userData.joint as number)) ?? hits[0];
