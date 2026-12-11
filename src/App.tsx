@@ -33,6 +33,11 @@ export const App: React.FC = () => {
   const [currentRun, setCurrentRun] = useState<AnalyzedRun | null>(null);
   /** 解析タブの再生位置（秒）。3D タブの表示コマに使う。 */
   const [analyzeTimeSec, setAnalyzeTimeSec] = useState(0);
+  /** 3D タブから解析タブへのシーク要求。同じ時刻への再要求も届くよう id を毎回変える。 */
+  const [analyzeSeekRequest, setAnalyzeSeekRequest] = useState<{ timeSec: number; id: number } | null>(null);
+  const handlePose3DSeek = useCallback((timeSec: number) => {
+    setAnalyzeSeekRequest((prev) => ({ timeSec, id: (prev?.id ?? 0) + 1 }));
+  }, []);
   /** 3D タブを一度でも開いたか。開いた後はタブ切替でも状態（3D 化結果・編集）を保つためマウントし続ける。 */
   const [pose3dOpened, setPose3dOpened] = useState(false);
   useEffect(() => {
@@ -121,6 +126,7 @@ export const App: React.FC = () => {
             onSelectVideo={handleSelectVideo}
             onRunAnalyzed={setCurrentRun}
             onTimeChange={setAnalyzeTimeSec}
+            seekRequest={analyzeSeekRequest}
           />
         </div>
 
@@ -143,7 +149,12 @@ export const App: React.FC = () => {
         >
           {pose3dOpened && (
             <Suspense fallback={<div className="card muted">3D 表示を読み込み中…</div>}>
-              <Pose3DTab isActive={activeTab === 'pose3d'} run={currentRun} timeSec={analyzeTimeSec} />
+              <Pose3DTab
+                isActive={activeTab === 'pose3d'}
+                run={currentRun}
+                timeSec={analyzeTimeSec}
+                onSeek={handlePose3DSeek}
+              />
             </Suspense>
           )}
         </div>

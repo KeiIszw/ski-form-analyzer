@@ -3,7 +3,8 @@
  *
  * - 初めて表示した時に、解析結果の 2D 骨格列を `liftRunTo3D`（MotionAGFormer-XS）で 3D 化する。
  *   結果はラン ID ごとにこのコンポーネント内でキャッシュする（数秒〜十数秒かかるため）。
- * - 表示時刻は解析タブの再生位置（`timeSec`）に追従する。タブ内のスライダー・コマ送り・再生でも動かせる。
+ * - 表示時刻は解析タブの再生位置（`timeSec`）に追従する。タブ内のスライダー・コマ送り・再生でも動かせ、
+ *   スライダー・コマ送り・一時停止で決めた時刻は `onSeek` で解析タブへ返す（再生中の毎フレームは送らない）。
  * - 関節をドラッグすると、親関節を中心に骨の長さを保ったまま回転し、子孫の関節も一緒に動く。
  *   編集した姿勢はコマごとに保持するが、解析結果や保存データには書き戻さない（表示上の試し用）。
  *
@@ -36,6 +37,8 @@ interface Pose3DTabProps {
   run: AnalyzedRun | null;
   /** 解析タブの現在の再生位置（秒）。 */
   timeSec: number;
+  /** 3D タブで時刻を動かした時に解析タブへ反映するためのコールバック。 */
+  onSeek?: (timeSec: number) => void;
 }
 
 type LiftState =
@@ -97,6 +100,15 @@ const PICK_RADIUS = 0.09;
  * 動かすと腰の幅が片側だけ歪んで見えるため対象外にする（脚は膝・足首を掴んで動かす）。
  */
 const FIXED_JOINTS = new Set<number>([H36M.PELVIS, H36M.R_HIP, H36M.L_HIP]);
+
+/** スライダーを連続で動かした時、解析タブへのシーク要求をまとめる待ち時間（ミリ秒）。最後の位置だけを送る。 */
+const SYNC_DEBOUNCE_MS = 120;
+
+/**
+ * 解析タブへシークを送った後、その結果として戻ってくる timeSec を無視する時間（ミリ秒）。
+ * 動画のシークは表示コマ単位に丸められるため、戻り値で 3D 側の位置が少しずれて見えるのを防ぐ。
+ */
+const ECHO_IGNORE_MS = 600;
 
 /** 3D タブ内の再生速度（実時間に対する倍率）。解析タブの既定 0.5x に合わせる。 */
 const PLAYBACK_RATE = 0.5;
@@ -235,7 +247,7 @@ function toNdc(ev: PointerEvent, el: HTMLElement): THREE.Vector2 {
   return new THREE.Vector2(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1);
 }
 
-export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec }) => {
+export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, onSeek }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const handlesRef = useRef<SceneHandles | null>(null);
   const trackCacheRef = useRef(new Map<string, PoseTrack>());
@@ -255,10 +267,36 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec }) 
   isActiveRef.current = isActive;
   const track = lift.status === 'ready' ? lift.track : null;
 
-  // 解析タブで選んだコマに追従する
+  const viewTimeRef = useRef(viewTime);
+  viewTimeRef.current = viewTime;
+  const onSeekRef = useRef(onSeek);
+  onSeekRef.current = onSeek;
+  const lastLocalSeekMsRef = useRef(0);
+  const syncTimerRef = useRef<number | null>(null);
+
+  // 解析タブで選んだコマに追従する（直前に 3D 側から送ったシークの戻りは無視する）
   useEffect(() => {
+    if (performance.now() - lastLocalSeekMsRef.current < ECHO_IGNORE_MS) return;
     setViewTime(timeSec);
   }, [timeSec]);
+
+  /** 3D タブで決めた時刻を、少し待ってから解析タブへ送る。連続操作中は最後の値だけを送る。 */
+  const syncToAnalyze = useCallback(() => {
+    lastLocalSeekMsRef.current = performance.now();
+    if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      lastLocalSeekMsRef.current = performance.now();
+      onSeekRef.current?.(viewTimeRef.current);
+    }, SYNC_DEBOUNCE_MS);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+    },
+    [],
+  );
 
   // 1. ランが変わったら編集内容を破棄し、別ランの 3D 化が走っていれば止める
   useEffect(() => {
@@ -473,6 +511,7 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec }) 
     setIsPlaying(false);
     const endSec = track.startSec + (track.length - 1) / track.fps;
     setViewTime((t) => Math.min(endSec, Math.max(track.startSec, t + delta / track.fps)));
+    syncToAnalyze();
   };
 
   const resetFrame = () => {
@@ -547,7 +586,11 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec }) 
                   type="button"
                   className="btn btn-icon"
                   aria-label={isPlaying ? '一時停止' : '再生'}
-                  onClick={() => setIsPlaying((p) => !p)}
+                  onClick={() => {
+                    // 一時停止した位置を解析タブへ反映する
+                    if (isPlaying) syncToAnalyze();
+                    setIsPlaying(!isPlaying);
+                  }}
                 >
                   {isPlaying ? (
                     <svg viewBox="0 0 24 24" fill="currentColor">
@@ -589,6 +632,7 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec }) 
               onChange={(e) => {
                 setIsPlaying(false);
                 setViewTime(Number(e.target.value));
+                syncToAnalyze();
               }}
               aria-label="表示するコマ"
             />

@@ -54,6 +54,8 @@ interface AnalyzeTabProps {
   onRunAnalyzed: (run: AnalyzedRun) => void;
   /** 再生位置（秒）が変わった時のコールバック（3D タブの表示コマ同期用）。 */
   onTimeChange?: (timeSec: number) => void;
+  /** 他タブ（3D タブ）からのシーク要求。id が変わるたびに timeSec へ移動する。 */
+  seekRequest?: { timeSec: number; id: number } | null;
 }
 
 /** HTMLVideoElement.requestVideoFrameCallback の標準型（未定義環境でも型安全に扱う）。 */
@@ -75,6 +77,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
   currentRun,
   onRunAnalyzed,
   onTimeChange,
+  seekRequest,
 }) => {
   const deviceProfile = useMemo(() => getDevicePerformanceProfile(), []);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -950,6 +953,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     seekWithAtomicPaint(v, clamped);
   };
 
+  // 3D タブでのシークを反映する。タブ非表示中でも onSeeked で時刻と描画が同期される
+  useEffect(() => {
+    if (!seekRequest || isAnalyzing || isExporting) return;
+    handleGaugeScrub(seekRequest.timeSec, true);
+    // seekRequest の id が変わった時だけ動かす（他の依存で再実行すると利用者の操作を上書きするため）
+  }, [seekRequest]);
+
   /** ゲージのドラッグ／タップ時に再生を止めて指定時刻へ滑らかにスクラブする。 */
   const handleGaugeScrub = (sec: number, pauseIfPlaying: boolean) => {
     const v = videoRef.current;
@@ -1503,6 +1513,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     setEndSec(val);
                     if (shouldSeek) seekTo(val);
                   }}
+                  onSeek={(sec) => handleGaugeScrub(sec, true)}
                 />
 
                 {rangeLength > deviceProfile.recommendedMaxRangeSec && (
@@ -1682,11 +1693,29 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
 };
 
 /**
- * スマホのタッチ操作に最適化した Pointer Events 方式の1本バー「トリミング」スライダー。
+ * スマホのタッチ操作に最適化した Pointer Events 方式の1本バー「トリミング」スライダー兼シークバー。
  *
- * iOS Safari / Android Chrome で不安定な二重 `<input type="range">` を廃止し、
- * バー上のどこを触っても近い方のハンドルを確実に掴め、指の上に現在時刻吹き出しを表示する。
+ * iOS Safari / Android Chrome で不安定な二重 `<input type="range">` を廃止している。
+ * 開始・終了ハンドルの近く（HANDLE_GRAB_PX 以内）を触るとトリミング範囲を変え、それ以外の場所を触ると
+ * 黄色い再生位置（プレイヘッド）をその位置へ動かしてドラッグでシークする。指の上に時刻の吹き出しを出す。
  */
+type TrimDragTarget = 'start' | 'end' | 'playhead';
+
+/** トリミングハンドルを掴んだとみなす距離（px）。ハンドルの直径 28px に指の誤差を足した値。 */
+const HANDLE_GRAB_PX = 20;
+
+/** ドラッグ中のシーク要求の最小間隔（ミリ秒）。連続シークでデコーダが詰まらないよう間引く。 */
+const DRAG_SEEK_INTERVAL_MS = 60;
+
+/**
+ * 指を離した後、シーク完了を待つ間プレイヘッドを離した位置に留める最大時間（ミリ秒）。
+ * 4K 動画や低速端末ではシークに 1〜2 秒かかり、その間に元の位置へ戻って見えるのを防ぐ。
+ */
+const SCRUB_HOLD_MAX_MS = 3000;
+
+/** シーク後の動画時刻が、離した位置とこの差（秒）以内になったら追従を動画側へ戻す。1コマ（30fps）強。 */
+const SCRUB_SETTLE_SEC = 0.06;
+
 const TrimRangeBar: React.FC<{
   durationSec: number;
   startSec: number;
@@ -1694,30 +1723,53 @@ const TrimRangeBar: React.FC<{
   currentTimeSec: number;
   onChangeStart: (sec: number, shouldSeek: boolean) => void;
   onChangeEnd: (sec: number, shouldSeek: boolean) => void;
-}> = ({ durationSec, startSec, endSec, currentTimeSec, onChangeStart, onChangeEnd }) => {
+  /** プレイヘッドのドラッグ・タップによるシーク（秒、トリミング範囲内に丸め済み）。 */
+  onSeek: (sec: number) => void;
+}> = ({ durationSec, startSec, endSec, currentTimeSec, onChangeStart, onChangeEnd, onSeek }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const draggingHandleRef = useRef<'start' | 'end' | null>(null);
-  const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(null);
+  const draggingHandleRef = useRef<TrimDragTarget | null>(null);
+  const [draggingHandle, setDraggingHandle] = useState<TrimDragTarget | null>(null);
+  /** プレイヘッドのドラッグ中の位置（秒）。動画のシーク完了を待たずに指へ追従させるため別に持つ。 */
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
   const lastSeekMsRef = useRef(0);
+
+  // 指を離した後は、動画のシークが追いつく（または SCRUB_HOLD_MAX_MS が過ぎる）まで離した位置を表示する
+  useEffect(() => {
+    if (scrubSec === null || draggingHandle === 'playhead') return;
+    if (Math.abs(currentTimeSec - scrubSec) < SCRUB_SETTLE_SEC) {
+      setScrubSec(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setScrubSec(null), SCRUB_HOLD_MAX_MS);
+    return () => window.clearTimeout(timer);
+  }, [scrubSec, currentTimeSec, draggingHandle]);
 
   const safeDur = Math.max(0.5, durationSec);
   const startPct = Math.max(0, Math.min(100, (startSec / safeDur) * 100));
   const endPct = Math.max(startPct, Math.min(100, (endSec / safeDur) * 100));
-  const playheadPct = Math.max(0, Math.min(100, (currentTimeSec / safeDur) * 100));
+  const playheadSec = scrubSec ?? currentTimeSec;
+  const playheadPct = Math.max(0, Math.min(100, (playheadSec / safeDur) * 100));
 
-  const clientXToSec = (clientX: number): number => {
+  /** クライアント X 座標を動画時刻（秒、丸めなし）へ変換する。 */
+  const clientXToRawSec = (clientX: number): number => {
     const el = trackRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Math.round(ratio * safeDur * 10) / 10;
+    return ratio * safeDur;
+  };
+  /** トリミング用に 0.1 秒単位へ丸めた時刻。 */
+  const clientXToSec = (clientX: number): number => Math.round(clientXToRawSec(clientX) * 10) / 10;
+
+  const throttleSeek = (forceSeek: boolean): boolean => {
+    const now = performance.now();
+    const shouldSeek = forceSeek || now - lastSeekMsRef.current >= DRAG_SEEK_INTERVAL_MS;
+    if (shouldSeek) lastSeekMsRef.current = now;
+    return shouldSeek;
   };
 
   const applyHandleSec = (handle: 'start' | 'end', rawSec: number, forceSeek: boolean) => {
-    const now = performance.now();
-    const shouldSeek = forceSeek || now - lastSeekMsRef.current >= 60;
-    if (shouldSeek) lastSeekMsRef.current = now;
-
+    const shouldSeek = throttleSeek(forceSeek);
     if (handle === 'start') {
       const next = Math.max(0, Math.min(rawSec, Math.max(0, endSec - 0.5)));
       onChangeStart(Math.round(next * 10) / 10, shouldSeek);
@@ -1727,29 +1779,50 @@ const TrimRangeBar: React.FC<{
     }
   };
 
+  /** プレイヘッドを移動する。再生範囲外へは出さない（コマ送りと同じくトリミング範囲内でシークする）。 */
+  const applyPlayheadSec = (rawSec: number, forceSeek: boolean) => {
+    const sec = Math.max(startSec, Math.min(endSec, rawSec));
+    setScrubSec(sec);
+    if (throttleSeek(forceSeek)) onSeek(sec);
+  };
+
+  const applyDrag = (target: TrimDragTarget, clientX: number, force: boolean) => {
+    if (target === 'playhead') applyPlayheadSec(clientXToRawSec(clientX), force);
+    else applyHandleSec(target, clientXToSec(clientX), force);
+  };
+
+  /** 触った位置から操作対象を決める。近いトリミングハンドルが優先、それ以外はプレイヘッド。 */
+  const pickTarget = (clientX: number): TrimDragTarget => {
+    const el = trackRef.current;
+    if (!el) return 'playhead';
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const startX = (startPct / 100) * rect.width;
+    const endX = (endPct / 100) * rect.width;
+    const distStart = Math.abs(x - startX);
+    const distEnd = Math.abs(x - endX);
+    if (Math.min(distStart, distEnd) > HANDLE_GRAB_PX) return 'playhead';
+    return distStart < distEnd || (distStart === distEnd && x <= startX) ? 'start' : 'end';
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    const sec = clientXToSec(e.clientX);
-    const distStart = Math.abs(sec - startSec);
-    const distEnd = Math.abs(sec - endSec);
-    const chosen: 'start' | 'end' =
-      distStart < distEnd || (distStart === distEnd && sec <= startSec) ? 'start' : 'end';
+    const chosen = pickTarget(e.clientX);
     draggingHandleRef.current = chosen;
     setDraggingHandle(chosen);
     e.currentTarget.setPointerCapture(e.pointerId);
-    applyHandleSec(chosen, sec, true);
+    applyDrag(chosen, e.clientX, true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const active = draggingHandleRef.current;
     if (!active) return;
-    applyHandleSec(active, clientXToSec(e.clientX), false);
+    applyDrag(active, e.clientX, false);
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
     const active = draggingHandleRef.current;
     if (!active) return;
-    const finalSec = clientXToSec(e.clientX);
-    applyHandleSec(active, finalSec, true);
+    applyDrag(active, e.clientX, true);
     draggingHandleRef.current = null;
     setDraggingHandle(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1784,7 +1857,12 @@ const TrimRangeBar: React.FC<{
             className="trim-fill"
             style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }}
           />
-          <div className="trim-playhead" style={{ left: `${playheadPct}%` }} />
+          <div
+            className={`trim-playhead ${draggingHandle === 'playhead' ? 'dragging' : ''}`}
+            style={{ left: `${playheadPct}%` }}
+          >
+            {draggingHandle === 'playhead' && <span className="trim-bubble">{playheadSec.toFixed(2)}s</span>}
+          </div>
 
           <div
             role="slider"

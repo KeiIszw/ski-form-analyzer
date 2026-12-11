@@ -659,6 +659,25 @@ select {
   border-radius: 2px;
   transform: translateX(-50%);
   pointer-events: none;
+  z-index: 2;
+}
+
+/* プレイヘッド上端のつまみ。バーの空いている所を触ると掴めることを示す */
+.trim-playhead::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: -7px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fbbf24;
+  border: 2px solid #0b1220;
+  transform: translateX(-50%);
+}
+
+.trim-playhead.dragging::before {
+  box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.3);
 }
 
 .trim-handle {
@@ -1055,4 +1074,9 @@ input[type='range'] {
   width: 100%;
   margin-top: 10px;
   accent-color: var(--accent);
+}
+
+/* プレイヘッドの吹き出しはつまみ（上に 7px はみ出す）と重ならないよう少し上げる */
+.trim-playhead .trim-bubble {
+  bottom: calc(100% + 14px);
 }
