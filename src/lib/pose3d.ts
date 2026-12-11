@@ -443,6 +443,11 @@ export function buildPoseTrack(seq: Pick<LiftSequence, 'startSec' | 'fps' | 'len
   };
 }
 
+/** トラック末尾フレームの時刻（秒）を返す。 */
+export function getPoseTrackEndSec(track: Pick<PoseTrack, 'startSec' | 'fps' | 'length'>): number {
+  return track.startSec + Math.max(0, track.length - 1) / track.fps;
+}
+
 /**
  * 指定時刻に最も近いフレーム番号を返す。トラック範囲外は null。
  * 端は半フレーム分だけ許容する（解析範囲の先頭・末尾のコマを選んだ時に表示が消えないように）。
@@ -456,6 +461,74 @@ export function frameIndexAtTime(track: Pick<PoseTrack, 'startSec' | 'fps' | 'le
 /** トラックから1フレーム分の関節位置 [17][3] を取り出す。 */
 export function getPoseAt(track: PoseTrack, index: number): Vec3[] {
   return Array.from({ length: 17 }, (_, j) => readJoint(track.positions, index, j));
+}
+
+/**
+ * 任意の時刻（秒）における 3D 姿勢を補間して返す。
+ *
+ * 25fps のトラックを 0.25x / 0.5x でスロー再生・動画書き出し・比較再生する際、
+ * 最近傍コマの切り替えだけではカクついて見えるため、前後コマの骨の向きを線形補間して
+ * `track.boneLengths` の長さで骨盤から組み立て直す（単純な座標補間だと回転中に骨が縮むため）。
+ *
+ * @param track 表示用 3D トラック。
+ * @param timeSec 取得したい時刻（秒）。トラック範囲外（端の半フレーム許容外）や欠損区間では null。
+ * @param edits コマ番号ごとの手動編集姿勢（指定時は元のコマ姿勢より優先する）。
+ */
+export function samplePoseAtTime(
+  track: PoseTrack,
+  timeSec: number,
+  edits?: ReadonlyMap<number, Vec3[]>,
+): Vec3[] | null {
+  if (track.length === 0) return null;
+  const exact = (timeSec - track.startSec) * track.fps;
+  if (exact < -0.5 || exact > track.length - 0.5) return null;
+
+  const clamped = Math.max(0, Math.min(track.length - 1, exact));
+  const idx0 = Math.floor(clamped);
+  const idx1 = Math.min(track.length - 1, idx0 + 1);
+  const alpha = clamped - idx0;
+
+  const resolveAt = (i: number): Vec3[] | null =>
+    edits?.get(i) ?? (track.valid[i] ? getPoseAt(track, i) : null);
+
+  const p0 = resolveAt(idx0);
+  if (alpha <= 1e-6 || idx0 === idx1) return p0;
+  const p1 = resolveAt(idx1);
+  if (!p0 || !p1) {
+    return alpha < 0.5 ? p0 : p1;
+  }
+
+  const out: Vec3[] = Array.from({ length: H36M_JOINT_COUNT }, () => [0, 0, 0]);
+  out[0] = [
+    p0[0][0] + (p1[0][0] - p0[0][0]) * alpha,
+    p0[0][1] + (p1[0][1] - p0[0][1]) * alpha,
+    p0[0][2] + (p1[0][2] - p0[0][2]) * alpha,
+  ];
+  for (let j = 1; j < H36M_JOINT_COUNT; j += 1) {
+    const parent = H36M_PARENTS[j];
+    const d0 = sub(p0[j], p0[parent]);
+    const d1 = sub(p1[j], p1[parent]);
+    const dx = d0[0] + (d1[0] - d0[0]) * alpha;
+    const dy = d0[1] + (d1[1] - d0[1]) * alpha;
+    const dz = d0[2] + (d1[2] - d0[2]) * alpha;
+    const len = Math.hypot(dx, dy, dz);
+    const boneLen = track.boneLengths[j];
+    if (len > 1e-6) {
+      const s = boneLen / len;
+      out[j] = [out[parent][0] + dx * s, out[parent][1] + dy * s, out[parent][2] + dz * s];
+    } else {
+      // 万一 2 コマ間で骨がちょうど真逆を向いて打ち消し合った場合は近い側の向きを維持する
+      const fallback = alpha < 0.5 ? d0 : d1;
+      const fLen = Math.hypot(fallback[0], fallback[1], fallback[2]) || 1;
+      const s = boneLen / fLen;
+      out[j] = [
+        out[parent][0] + fallback[0] * s,
+        out[parent][1] + fallback[1] * s,
+        out[parent][2] + fallback[2] * s,
+      ];
+    }
+  }
+  return out;
 }
 
 /** 関節 joint とその子孫（骨格木の下流）を返す。 */

@@ -1,13 +1,13 @@
 /**
  * 「並列比較＆マークアップ（Compare）」タブコンポーネント。
  *
- * 2本のスキー動画（例: 自分の過去ランと今回、またはお手本と自分）を並べて
+ * 左側の「動画 A」と、右側の比較対象（「比較動画 B」または解析済みの「3D 姿勢」）を並べて
  * 同期ポイント合わせ・スロー再生・コマ送りを行うとともに、
- * 折りたたみ式マークアップバーを開いて動画実アスペクト比に一致した Canvas へ
- * 自由線・直線・3点角度計測を描画できる。
+ * 折りたたみ式マークアップバーを開いて自由線・直線・3点角度計測を描画できる。
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import type { AnalyzedRun } from '../types';
 import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
@@ -17,23 +17,41 @@ import {
   type StrokeShape,
 } from '../lib/markup';
 import { saveCanvasPngWithShare } from '../lib/saveMedia';
+import type { ComparePose3DHandle } from './ComparePose3DPane';
+
+/** three.js を初回バンドルから分離するため、比較タブで 3D 姿勢を選んだ時に遅延読み込みする。 */
+const LazyComparePose3DPane = lazy(() =>
+  import('./ComparePose3DPane').then((m) => ({ default: m.ComparePose3DPane })),
+);
+
+type CompareTargetMode = 'video' | 'pose3d';
 
 interface CompareTabProps {
   /** タブが現在表示中か（非表示時は自動一時停止・再表示時に Canvas を再計測する）。 */
   isActive: boolean;
   /** 解析タブで読み込み済みの動画 URL（動画Aの初期値として引き継ぐ。破棄は App 側が管理）。 */
   primaryVideoUrl: string | null;
+  /** 解析タブの解析結果（比較対象に「3D 姿勢」を選んだ時に使用する）。 */
+  currentRun: AnalyzedRun | null;
 }
 
 /** 30fps 動画向けの標準1コマ送り幅（秒）。 */
 const FRAME_STEP_SEC = 1 / 30;
 
-export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUrl }) => {
+export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUrl, currentRun }) => {
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const pose3dRef = useRef<ComparePose3DHandle | null>(null);
+  /** 動画Aでユーザーが手動で「ここを同期点に」を押したか（自動引き継ぎ動画と3D姿勢の初期頭出し判定用）。 */
+  const manualSyncARef = useRef(false);
 
   // このタブを一度でも開くまでは解析タブの動画 URL を裏で同時デコードしない（動画切替時の競合防止）
   const [hasActivated, setHasActivated] = useState(isActive);
+
+  const [targetMode, setTargetMode] = useState<CompareTargetMode>('video');
+  /** 一度でも 3D モードを開いたらマウントを維持し、視点や同期点が消えないようにする。 */
+  const [pose3dMounted, setPose3dMounted] = useState(false);
+  const [pose3dReady, setPose3dReady] = useState(false);
 
   // このタブ内で独自に選んだ動画のみローカル Blob URL として管理・解放する
   const [localUrlA, setLocalUrlA] = useState<string | null>(null);
@@ -55,8 +73,16 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     }
   }, [isActive]);
 
+  useEffect(() => {
+    if (targetMode === 'pose3d') {
+      setPose3dMounted(true);
+    }
+  }, [targetMode]);
+
   const urlA = localUrlA ?? (hasActivated ? primaryVideoUrl : null);
   const urlB = localUrlB;
+  const hasActiveTargetB = targetMode === 'pose3d' ? pose3dReady : Boolean(urlB);
+  const canTransport = Boolean(urlA || hasActiveTargetB);
 
   // ローカル生成した Blob URL のメモリリークを防ぐため差し替え・アンマウント時に遅延解放する
   useEffect(() => {
@@ -78,16 +104,30 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   // 解析タブの動画が変わった際に同期点・描画の整合性を保つ（動画Aを自動引き継ぎ中の場合）
   useEffect(() => {
     if (!localUrlA) {
+      manualSyncARef.current = false;
       setSyncOffsetA(0);
       setShapesA([]);
     }
   }, [primaryVideoUrl, localUrlA]);
+
+  // 動画Aが解析元動画（自動引き継ぎ）のまま 3D 姿勢モードを選んだ場合、
+  // ユーザーが手動で同期点を設定していなければ解析区間の開始時刻へ動画Aの同期点・再生位置を自動で揃える
+  useEffect(() => {
+    if (targetMode !== 'pose3d' || localUrlA || manualSyncARef.current || !currentRun) return;
+    const start = currentRun.rangeSec.start;
+    setSyncOffsetA(start);
+    const a = videoARef.current;
+    if (a && a.paused && Math.abs(a.currentTime - start) > 0.05) {
+      a.currentTime = clampVideoTime(a, start);
+    }
+  }, [targetMode, localUrlA, currentRun]);
 
   // 他タブへ切り替えた際は再生を止めてリソース消費を防ぐ
   useEffect(() => {
     if (!isActive && isPlaying) {
       videoARef.current?.pause();
       videoBRef.current?.pause();
+      pose3dRef.current?.pause();
       setIsPlaying(false);
     }
   }, [isActive, isPlaying]);
@@ -96,6 +136,19 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     if (videoARef.current) videoARef.current.playbackRate = playbackRate;
     if (videoBRef.current) videoBRef.current.playbackRate = playbackRate;
   }, [playbackRate]);
+
+  const pauseAll = () => {
+    videoARef.current?.pause();
+    videoBRef.current?.pause();
+    pose3dRef.current?.pause();
+    setIsPlaying(false);
+  };
+
+  const handleSwitchTargetMode = (nextMode: CompareTargetMode) => {
+    if (nextMode === targetMode) return;
+    pauseAll();
+    setTargetMode(nextMode);
+  };
 
   const handleToggleMarkupBar = () => {
     setShowMarkupBar((prev) => {
@@ -110,6 +163,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const handleFilePick = (side: 'A' | 'B', file: File) => {
     const nextUrl = URL.createObjectURL(file);
     if (side === 'A') {
+      manualSyncARef.current = false;
       setLocalUrlA(nextUrl);
       setSyncOffsetA(0);
       setShapesA([]);
@@ -124,55 +178,90 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     const a = videoARef.current;
     const b = videoBRef.current;
     if (isPlaying) {
-      a?.pause();
-      b?.pause();
-      setIsPlaying(false);
+      pauseAll();
     } else {
       if (a) {
+        if (a.ended) {
+          a.currentTime = clampVideoTime(a, syncOffsetA);
+        }
         a.playbackRate = playbackRate;
-        void a.play();
+        a.play().catch(() => {});
       }
-      if (b) {
+      if (targetMode === 'pose3d') {
+        pose3dRef.current?.play();
+      } else if (b) {
+        if (b.ended) {
+          b.currentTime = clampVideoTime(b, syncOffsetB);
+        }
         b.playbackRate = playbackRate;
-        void b.play();
+        b.play().catch(() => {});
       }
       setIsPlaying(true);
     }
   };
 
   const jumpToSyncStart = () => {
+    pauseAll();
     const a = videoARef.current;
     const b = videoBRef.current;
-    a?.pause();
-    b?.pause();
-    setIsPlaying(false);
     if (a) a.currentTime = clampVideoTime(a, syncOffsetA);
-    if (b) b.currentTime = clampVideoTime(b, syncOffsetB);
+    if (targetMode === 'pose3d') {
+      pose3dRef.current?.jumpToSyncStart();
+    } else if (b) {
+      b.currentTime = clampVideoTime(b, syncOffsetB);
+    }
   };
 
   const stepBoth = (deltaSec: number) => {
+    pauseAll();
     const a = videoARef.current;
     const b = videoBRef.current;
-    a?.pause();
-    b?.pause();
-    setIsPlaying(false);
     if (a) a.currentTime = clampVideoTime(a, a.currentTime + deltaSec);
-    if (b) b.currentTime = clampVideoTime(b, b.currentTime + deltaSec);
+    if (targetMode === 'pose3d') {
+      pose3dRef.current?.stepBy(deltaSec);
+    } else if (b) {
+      b.currentTime = clampVideoTime(b, b.currentTime + deltaSec);
+    }
   };
 
-  const handleAnyVideoEnded = () => {
+  const handleAnyTargetEnded = () => {
     const aPaused = !videoARef.current || videoARef.current.paused || videoARef.current.ended;
-    const bPaused = !videoBRef.current || videoBRef.current.paused || videoBRef.current.ended;
+    const bPaused =
+      targetMode === 'pose3d'
+        ? !(pose3dRef.current?.isPlaying() ?? false)
+        : !videoBRef.current || videoBRef.current.paused || videoBRef.current.ended;
     if (aPaused && bPaused) {
       setIsPlaying(false);
     }
   };
 
+  /** 右側ペインのカード見出し左側に置く「比較動画 / 3D 姿勢」切替ボタン群。 */
+  const targetModeSwitcher = (
+    <div className="row" role="group" aria-label="比較対象の種類">
+      <button
+        type="button"
+        className={`btn btn-chip ${targetMode === 'video' ? 'active' : ''}`}
+        aria-pressed={targetMode === 'video'}
+        onClick={() => handleSwitchTargetMode('video')}
+      >
+        比較動画
+      </button>
+      <button
+        type="button"
+        className={`btn btn-chip ${targetMode === 'pose3d' ? 'active' : ''}`}
+        aria-pressed={targetMode === 'pose3d'}
+        onClick={() => handleSwitchTargetMode('pose3d')}
+      >
+        3D 姿勢
+      </button>
+    </div>
+  );
+
   return (
     <>
       <div className="card">
         <div className="card-title">
-          <span>2動画の並列同期比較</span>
+          <span>並列同期比較</span>
         </div>
 
         <div className="playback-bar" style={{ marginTop: 0 }}>
@@ -180,7 +269,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
             <button
               type="button"
               className="btn btn-icon"
-              disabled={!urlA && !urlB}
+              disabled={!canTransport}
               onClick={jumpToSyncStart}
               aria-label="最初（同期点）に戻る"
               title="最初（同期点）に戻る"
@@ -194,7 +283,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
             <button
               type="button"
               className="btn btn-icon"
-              disabled={!urlA && !urlB}
+              disabled={!canTransport}
               onClick={() => stepBoth(-FRAME_STEP_SEC)}
               aria-label="1コマ戻る"
               title="1コマ戻る"
@@ -207,7 +296,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
             <button
               type="button"
               className={`btn btn-icon ${isPlaying ? 'btn-primary' : ''}`}
-              disabled={!urlA && !urlB}
+              disabled={!canTransport}
               onClick={toggleSyncPlay}
               aria-label={isPlaying ? '同時一時停止' : '同時再生'}
               title={isPlaying ? '同時一時停止' : '同時再生'}
@@ -226,7 +315,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
             <button
               type="button"
               className="btn btn-icon"
-              disabled={!urlA && !urlB}
+              disabled={!canTransport}
               onClick={() => stepBoth(FRAME_STEP_SEC)}
               aria-label="1コマ進む"
               title="1コマ進む"
@@ -303,7 +392,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
 
       <div className="compare-grid">
         <ComparePane
-          label="動画 A"
+          headerLeft={<span>動画 A</span>}
           isActive={isActive}
           videoRef={videoARef}
           videoUrl={urlA}
@@ -315,27 +404,60 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
           onShapesChange={setShapesA}
           onPickFile={(f) => handleFilePick('A', f)}
           onSetSyncHere={() => {
-            if (videoARef.current) setSyncOffsetA(videoARef.current.currentTime);
+            if (videoARef.current) {
+              manualSyncARef.current = true;
+              setSyncOffsetA(videoARef.current.currentTime);
+            }
           }}
-          onVideoEnded={handleAnyVideoEnded}
+          onVideoEnded={handleAnyTargetEnded}
         />
-        <ComparePane
-          label="動画 B（比較対象）"
-          isActive={isActive}
-          videoRef={videoBRef}
-          videoUrl={urlB}
-          syncOffset={syncOffsetB}
-          playbackRate={playbackRate}
-          drawTool={drawTool}
-          drawColor={drawColor}
-          shapes={shapesB}
-          onShapesChange={setShapesB}
-          onPickFile={(f) => handleFilePick('B', f)}
-          onSetSyncHere={() => {
-            if (videoBRef.current) setSyncOffsetB(videoBRef.current.currentTime);
-          }}
-          onVideoEnded={handleAnyVideoEnded}
-        />
+
+        <div style={{ display: targetMode === 'video' ? 'block' : 'none' }}>
+          <ComparePane
+            headerLeft={targetModeSwitcher}
+            isActive={isActive && targetMode === 'video'}
+            videoRef={videoBRef}
+            videoUrl={urlB}
+            syncOffset={syncOffsetB}
+            playbackRate={playbackRate}
+            drawTool={drawTool}
+            drawColor={drawColor}
+            shapes={shapesB}
+            onShapesChange={setShapesB}
+            onPickFile={(f) => handleFilePick('B', f)}
+            onSetSyncHere={() => {
+              if (videoBRef.current) setSyncOffsetB(videoBRef.current.currentTime);
+            }}
+            onVideoEnded={handleAnyTargetEnded}
+          />
+        </div>
+
+        {pose3dMounted && (
+          <div style={{ display: targetMode === 'pose3d' ? 'block' : 'none' }}>
+            <Suspense
+              fallback={
+                <div className="card">
+                  <div className="card-title">{targetModeSwitcher}</div>
+                  <p className="muted">3D 表示を読み込み中…</p>
+                </div>
+              }
+            >
+              <LazyComparePose3DPane
+                ref={pose3dRef}
+                headerLeft={targetModeSwitcher}
+                isActive={isActive && targetMode === 'pose3d'}
+                run={currentRun}
+                playbackRate={playbackRate}
+                drawTool={drawTool}
+                drawColor={drawColor}
+                shapes={shapesB}
+                onShapesChange={setShapesB}
+                onReadyChange={setPose3dReady}
+                onEnded={handleAnyTargetEnded}
+              />
+            </Suspense>
+          </div>
+        )}
       </div>
     </>
   );
@@ -348,7 +470,7 @@ function clampVideoTime(video: HTMLVideoElement, targetSec: number): number {
 }
 
 interface ComparePaneProps {
-  label: string;
+  headerLeft: React.ReactNode;
   isActive: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string | null;
@@ -365,7 +487,7 @@ interface ComparePaneProps {
 
 /** 1本分の動画＋実アスペクト比一致マークアップ Canvas ペイン。 */
 const ComparePane: React.FC<ComparePaneProps> = ({
-  label,
+  headerLeft,
   isActive,
   videoRef,
   videoUrl,
@@ -511,12 +633,15 @@ const ComparePane: React.FC<ComparePaneProps> = ({
       setVideoAspect({ width: v.videoWidth, height: v.videoHeight });
     }
     v.playbackRate = playbackRate;
+    if (syncOffset > 0 && v.currentTime < 0.05) {
+      v.currentTime = clampVideoTime(v, syncOffset);
+    }
   };
 
   return (
     <div className="card">
       <div className="card-title">
-        <span>{label}</span>
+        {headerLeft}
         <div className="row">
           <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
             動画選択
@@ -577,6 +702,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
                   controls={drawTool === 'none'}
                   onLoadedMetadata={handleLoadedMetadata}
                   onTimeUpdate={(e) => setTimeSec(e.currentTarget.currentTime)}
+                  onSeeking={(e) => setTimeSec(e.currentTarget.currentTime)}
                   onSeeked={(e) => setTimeSec(e.currentTarget.currentTime)}
                   onEnded={onVideoEnded}
                 />

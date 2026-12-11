@@ -22,6 +22,7 @@ import {
   mergeWindowOutputs,
   planLiftWindows,
   rotateSubtree,
+  samplePoseAtTime,
   type Vec3,
 } from './pose3d';
 
@@ -234,5 +235,38 @@ describe('rotateSubtree', () => {
   it('根（骨盤）は動かせない', () => {
     expect(rotateSubtree(pose, H36M.PELVIS, [1, 0, 0])).toBe(pose);
     expect(H36M_PARENTS[H36M.PELVIS]).toBe(-1);
+  });
+});
+
+describe('samplePoseAtTime', () => {
+  const raw = new Float32Array(2 * 51);
+  raw.set(rawStanding(1), 0);
+  raw.set(rawStanding(1), 51);
+  const track = buildPoseTrack({ startSec: 2, fps: 25, length: 2, valid: Uint8Array.of(1, 1) }, raw);
+  const base0 = getPoseAt(track, 0);
+  const rotated1 = rotateSubtree(getPoseAt(track, 1), H36M.L_KNEE, [0, 0, 1]);
+  const edits = new Map<number, Vec3[]>([[1, rotated1]]);
+
+  it('コマの中間時刻でも全ての骨の長さを保ったまま滑らかに補間する', () => {
+    const mid = samplePoseAtTime(track, 2 + 0.5 / 25, edits)!;
+    expect(mid).not.toBeNull();
+    for (let j = 1; j < 17; j += 1) {
+      const parent = H36M_PARENTS[j];
+      expect(dist(mid[j], mid[parent])).toBeCloseTo(track.boneLengths[j], 5);
+    }
+    // 左膝は下向き（base0）と前向き（rotated1）のちょうど45度中間になる
+    const hip = mid[H36M.L_HIP];
+    const knee = mid[H36M.L_KNEE];
+    expect(knee[2] - hip[2]).toBeGreaterThan(0.1);
+    expect(knee[1] - hip[1]).toBeLessThan(-0.1);
+    // 編集していない先頭コマ時刻では base0 と一致する
+    expect(samplePoseAtTime(track, 2, edits)).toEqual(base0);
+  });
+
+  it('範囲外や欠損フレームは null を返す', () => {
+    expect(samplePoseAtTime(track, 1.5)).toBeNull();
+    expect(samplePoseAtTime(track, 3.0)).toBeNull();
+    const invalidTrack = { ...track, valid: Uint8Array.of(0, 0) };
+    expect(samplePoseAtTime(invalidTrack, 2 + 0.3 / 25)).toBeNull();
   });
 });

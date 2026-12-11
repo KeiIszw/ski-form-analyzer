@@ -259,3 +259,161 @@ export async function exportAnnotatedVideo(params: {
     }
   }
 }
+
+/**
+ * 3D 姿勢タブの再生映像を、現在の視点・選択中の再生速度のまま録画して Blob として返す。
+ *
+ * 初回バンドルへ three.js を巻き込まないよう、3D シーンそのものは受け取らず、
+ * 時刻 `timeSec` のフレームを描画して WebGL キャンバスを返す `renderAtTime` コールバックを受け取る。
+ *
+ * @param params.startSec 書き出し開始時刻（秒）。
+ * @param params.endSec 書き出し終了時刻（秒）。
+ * @param params.playbackRate 再生速度倍率（例: 0.25, 0.5, 1.0）。スロー倍率に応じて出力動画の長さも伸びる。
+ * @param params.renderAtTime 指定時刻の 3D シーンを即座に描画し、その描画直後の Canvas を返す関数。
+ */
+export async function exportPose3DVideo(params: {
+  startSec: number;
+  endSec: number;
+  playbackRate: number;
+  renderAtTime: (timeSec: number) => HTMLCanvasElement;
+  onProgress?: (percent: number, message: string) => void;
+  signal?: AbortSignal;
+}): Promise<ExportedVideoResult> {
+  const { renderAtTime, onProgress, signal } = params;
+  if (signal?.aborted) {
+    throw new DOMException('動画の書き出しがキャンセルされました。', 'AbortError');
+  }
+
+  const { mimeType, extension } = pickSupportedVideoMimeType();
+  const rate = Math.max(0.1, params.playbackRate || 1.0);
+  const startSec = params.startSec;
+  const endSec = Math.max(startSec + 0.1, params.endSec);
+  const totalSpan = Math.max(0.1, endSec - startSec);
+
+  const firstSrc = renderAtTime(startSec);
+  const origW = firstSrc.width || 640;
+  const origH = firstSrc.height || 480;
+  const scale = Math.min(1, EXPORT_MAX_DIM / Math.max(origW, origH));
+  // H.264 / VP9 エンコーダ互換のため偶数サイズへ丸める
+  const outW = Math.max(128, Math.round((origW * scale) / 2) * 2);
+  const outH = Math.max(128, Math.round((origH * scale) / 2) * 2);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('3D 書き出し用 Canvas を初期化できませんでした。');
+  }
+
+  const copyFrame = (timeSec: number) => {
+    const src = renderAtTime(timeSec);
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(src, 0, 0, outW, outH);
+  };
+
+  onProgress?.(2, '3D 動画の書き出し準備中…');
+  // Chromium で captureStream(fps) のフレームバッファを確実に初期化するため、先に1フレーム描画しておく
+  copyFrame(startSec);
+
+  const stream = canvas.captureStream(30);
+  const recorderOptions: MediaRecorderOptions = mimeType
+    ? { mimeType, videoBitsPerSecond: 4_000_000 }
+    : { videoBitsPerSecond: 4_000_000 };
+  const recorder = new MediaRecorder(stream, recorderOptions);
+  const chunks: BlobPart[] = [];
+  let encoderReady = false;
+
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) {
+      encoderReady = true;
+      chunks.push(ev.data);
+    }
+  };
+
+  try {
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      let timerId = 0;
+      let finished = false;
+
+      const stopRecording = (abortErr?: Error) => {
+        if (finished) return;
+        finished = true;
+        if (timerId) window.clearTimeout(timerId);
+        signal?.removeEventListener('abort', onAbort);
+
+        if (abortErr) {
+          try {
+            if (recorder.state !== 'inactive') recorder.stop();
+          } catch {
+            // 無視
+          }
+          reject(abortErr);
+          return;
+        }
+
+        recorder.onstop = () => {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        };
+        recorder.onerror = () => {
+          reject(new Error('3D 動画のエンコード中にエラーが発生しました。'));
+        };
+
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        } else {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        }
+      };
+
+      const onAbort = () => {
+        stopRecording(new DOMException('動画の書き出しがキャンセルされました。', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      // Chromium の H.264 MediaRecorder は初回起動時にエンコーダ初期化へ約 600〜700ms かかり、
+      // その間に描画したフレームが落ちる（2026-12-12 実測）。最初のチャンクが届く（または最大 1.2 秒経過する）
+      // までは先頭フレームを描き続けて待機し、準備完了時点から時刻進行を始める。
+      const bootAt = performance.now();
+      let startedAt: number | null = null;
+      recorder.start(80);
+      copyFrame(startSec);
+
+      // requestAnimationFrame ではなく 33ms 間隔（約30fps）タイマーで駆動することで、
+      // 書き出し中に一時的に非フォーカスになっても進行が完全に止まらないようにする
+      const step = () => {
+        if (finished) return;
+        const now = performance.now();
+        if (startedAt === null && (encoderReady || now - bootAt >= 1200)) {
+          startedAt = now;
+        }
+        if (startedAt === null) {
+          copyFrame(startSec);
+          timerId = window.setTimeout(step, 33);
+          return;
+        }
+
+        const elapsedSec = (now - startedAt) / 1000;
+        const simTime = Math.min(endSec, startSec + elapsedSec * rate);
+        copyFrame(simTime);
+        const pct = Math.min(99, Math.max(5, Math.round(((simTime - startSec) / totalSpan) * 95) + 4));
+        onProgress?.(pct, `3D 動画を書き出し中… (${pct}%)`);
+
+        if (simTime >= endSec - 1e-4) {
+          // 最終フレームに 1 コマ分の表示時間を与えてから stop する
+          timerId = window.setTimeout(() => stopRecording(), 50);
+          return;
+        }
+        timerId = window.setTimeout(step, 33);
+      };
+
+      timerId = window.setTimeout(step, 33);
+    });
+
+    onProgress?.(100, '3D 動画書き出し完了');
+    return { blob, extension };
+  } finally {
+    stream.getTracks().forEach((tr) => tr.stop());
+  }
+}

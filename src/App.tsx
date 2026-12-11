@@ -137,7 +137,11 @@ export const App: React.FC = () => {
             gap: 14,
           }}
         >
-          <MemoCompareTab isActive={activeTab === 'compare'} primaryVideoUrl={videoUrl} />
+          <MemoCompareTab
+            isActive={activeTab === 'compare'}
+            primaryVideoUrl={videoUrl}
+            currentRun={currentRun}
+          />
         </div>
 
         <div
