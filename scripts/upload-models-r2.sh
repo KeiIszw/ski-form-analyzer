@@ -24,11 +24,13 @@ MODELS=(
   "deimv2-n-coco-640.onnx"
   "rtmpose-m-halpe26-256x192.onnx"
   "vitpose-base-u8-256x192.onnx"
+  # 3D タブ用。scripts/export-lifter-onnx.py で生成する
+  "motionagformer-xs-h36m-27.onnx"
 )
 
 for file in "${MODELS[@]}"; do
   if [[ ! -f "${MODEL_DIR}/${file}" ]]; then
-    echo "Error: ${MODEL_DIR}/${file} が見つかりません。先に ./scripts/download-models.sh を実行してください。" >&2
+    echo "Error: ${MODEL_DIR}/${file} が見つかりません。先に ./scripts/download-models.sh（3D 用は scripts/export-lifter-onnx.py）を実行してください。" >&2
     exit 1
   fi
 done

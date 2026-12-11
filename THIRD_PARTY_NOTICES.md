@@ -12,6 +12,7 @@ EdgeTrace のソースコード本体は [MIT License](./LICENSE) のもとで�
 | Vite | 8.4.2 | MIT | https://github.com/vitejs/vite |
 | `@vitejs/plugin-react` | 6.3.1 | MIT | https://github.com/vitejs/vite-plugin-react |
 | Vitest | 5.1.2 | MIT | https://github.com/vitest-dev/vitest |
+| three.js (`three`) | 0.187.0 | MIT | https://github.com/mrdoob/three.js |
 | TypeScript | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript |
 
 ※ ONNX Runtime Web の WASM ランタイムは実行時に jsDelivr CDN (`https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/`) から読み込みます。
@@ -37,3 +38,9 @@ EdgeTrace のソースコード本体は [MIT License](./LICENSE) のもとで�
    - ONNX 配布元: [onnx-community/vitpose-base-simple](https://huggingface.co/onnx-community/vitpose-base-simple) (`onnx/model_uint8.onnx`)
    - ライセンス: **Apache License 2.0**
    - 備考: 学習済み重みは MS COCO データセット由来です。商用利用・再配布時は学習データセット条件をご確認ください。
+
+4. **MotionAGFormer-XS (Human3.6M, 27 フレーム)** (`motionagformer-xs-h36m-27.onnx`, 約 9.8 MB)
+   - 元プロジェクト: [TaatiTeam/MotionAGFormer](https://github.com/TaatiTeam/MotionAGFormer)（WACV 2024）
+   - ONNX: 配布元が無いため、公式の学習済み重みから [scripts/export-lifter-onnx.py](./scripts/export-lifter-onnx.py) で変換して使用します。
+   - ライセンス: **Apache License 2.0**（コード・公開重み）
+   - 備考: 学習済み重みは Human3.6M データセットで学習されています。Human3.6M の利用規約は非商用の研究目的に限定されているため、商用サービス等で使う場合は学習データセットの条件をご確認ください。

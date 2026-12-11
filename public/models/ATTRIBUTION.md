@@ -16,3 +16,8 @@ The `.onnx` model files placed in this directory are all Apache License 2.0 comp
    - Architecture: RTMPose-M SimCC Body7 + Halpe26 (700e, 256×192) — [open-mmlab/mmpose](https://github.com/open-mmlab/mmpose)
    - ONNX Export: [Tau-J/RTMPose](https://huggingface.co/Tau-J/RTMPose)
    - License: Apache License 2.0
+
+4. `motionagformer-xs-h36m-27.onnx` (9.8 MB)
+   - Architecture: MotionAGFormer-XS (2D-to-3D pose lifting, 27 frames, Human3.6M) — [TaatiTeam/MotionAGFormer](https://github.com/TaatiTeam/MotionAGFormer)
+   - ONNX Export: converted locally from the official checkpoint with `scripts/export-lifter-onnx.py`
+   - License: Apache License 2.0 (code and released weights). The weights were trained on Human3.6M, whose license restricts use to non-commercial research.

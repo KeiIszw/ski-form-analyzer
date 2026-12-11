@@ -33,3 +33,9 @@ curl -fL \
 
 ls -lh "${MODELS_DIR}"/*.onnx
 echo "Done! All models saved to ${MODELS_DIR}"
+
+# 3D タブの 2D→3D 変換モデル（MotionAGFormer-XS）は ONNX の配布元が無いため、ここでは取得しない。
+if [[ ! -f "${MODELS_DIR}/motionagformer-xs-h36m-27.onnx" ]]; then
+  echo ""
+  echo "Note: 3D タブを使う場合は scripts/export-lifter-onnx.py で motionagformer-xs-h36m-27.onnx を生成してください。"
+fi
