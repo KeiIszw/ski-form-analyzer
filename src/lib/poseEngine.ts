@@ -90,6 +90,8 @@ interface FrameInferenceOutput {
   activeBox: DetectedBox | null;
   detectedThisFrame: boolean;
   usedDetector: boolean;
+  /** ONNX モデルの計算時間（ミリ秒）。Worker 経路のみ計測する。 */
+  modelRunMs?: number;
 }
 
 /** Worker + OffscreenCanvas + createImageBitmap による完全非ブロッキング推論が利用可能か判定する。 */
@@ -264,6 +266,7 @@ class PoseWorkerClient {
       activeBox: res.activeBox,
       detectedThisFrame: res.detectedThisFrame,
       usedDetector: res.usedDetector,
+      modelRunMs: res.modelRunMs,
     };
   }
 }
@@ -970,6 +973,7 @@ export async function analyzeVideoRange(
     /** 端末ごとの遅さの内訳を調べるための累計時間（ミリ秒）。コマの読み出し待ちと AI 推論待ち。 */
     let frameReadMs = 0;
     let inferMs = 0;
+    let modelRunMs = 0;
 
     /**
      * 指定時刻へシークし、推論用に縮小したコマを ImageBitmap として取り出す（Worker 経路専用）。
@@ -1087,6 +1091,7 @@ export async function analyzeVideoRange(
           stepOut = fb;
         }
         inferMs += performance.now() - inferStartMs;
+        modelRunMs += stepOut.modelRunMs ?? 0;
 
         if (stepOut.detectedThisFrame && stepOut.activeBox) {
           const nextCenter = {
@@ -1192,6 +1197,7 @@ export async function analyzeVideoRange(
         frameCount: timestamps.length,
         avgFrameReadMs: frameReadMs / frameCount,
         avgInferMs: inferMs / frameCount,
+        avgModelRunMs: useWorker ? modelRunMs / frameCount : undefined,
       },
     };
   } finally {

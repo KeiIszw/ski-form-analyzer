@@ -196,4 +196,9 @@ export interface AnalysisPerf {
   avgFrameReadMs: number;
   /** 1コマあたりの AI 推論の平均時間（ミリ秒）。 */
   avgInferMs: number;
+  /**
+   * avgInferMs のうち ONNX モデルの計算だけの平均時間（ミリ秒、Worker 経路のみ）。
+   * 残りは画像の切り出し・画素の読み出し・転送で、ブラウザのプライバシー保護（Canvas 読み出しへのノイズ付加等）で遅くなり得る。
+   */
+  avgModelRunMs?: number;
 }

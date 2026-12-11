@@ -109,7 +109,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     onTimeChange?.(currentTimeSec);
   }, [currentTimeSec, onTimeChange]);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(0.5);
+  const [playbackRate, setPlaybackRate] = useState(1);
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [showAngles, setShowAngles] = useState(true);
   const [highlightedMetric, setHighlightedMetric] = useState<HighlightMetricKey | null>(null);
@@ -1703,7 +1703,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               <div className="muted analysis-perf-note">
                 解析 {currentRun.perf.totalSec.toFixed(1)} 秒（{currentRun.perf.frameCount} コマ、1コマあたり
                 動画の読み出し待ち {Math.round(currentRun.perf.avgFrameReadMs)} ms ・ AI 推論{' '}
-                {Math.round(currentRun.perf.avgInferMs)} ms、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒）
+                {Math.round(currentRun.perf.avgInferMs)} ms
+                {currentRun.perf.avgModelRunMs !== undefined &&
+                  `（うちモデル計算 ${Math.round(currentRun.perf.avgModelRunMs)} ms）`}
+                、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒）
               </div>
             )}
             <div className="metrics-grid">

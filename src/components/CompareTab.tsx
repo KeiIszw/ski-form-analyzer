@@ -58,7 +58,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const [localUrlB, setLocalUrlB] = useState<string | null>(null);
   const [syncOffsetA, setSyncOffsetA] = useState(0);
   const [syncOffsetB, setSyncOffsetB] = useState(0);
-  const [playbackRate, setPlaybackRate] = useState(0.5);
+  const [playbackRate, setPlaybackRate] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [showMarkupBar, setShowMarkupBar] = useState(false);
