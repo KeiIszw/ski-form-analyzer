@@ -310,8 +310,8 @@ describe('correctShinDepth', () => {
   }
 
   it('正面撮りで 2D の脛が縮んでいれば、その分だけ前傾させる（膝が手前・足首が奥）', () => {
-    // 2D の脛 / 腿 の比が「35° 前傾」に相当するよう作る（正面撮りの控えめ係数 1.14 と脛/腿の比 0.985 を織り込む）
-    const shin2D = (0.45 * 0.985 * Math.cos((35 * Math.PI) / 180)) / 1.14;
+    // 2D の脛 / 腿 の比が「35° 前傾」に相当するよう作る（正面撮りの控えめ係数 1.2 と脛/腿の比 0.985 を織り込む）
+    const shin2D = (0.45 * 0.985 * Math.cos((35 * Math.PI) / 180)) / 1.2;
     const { raw, input, valid } = legScene(30, shin2D, false);
     const res = shinLean(correctShinDepth(raw, input, valid, 30));
     expect(res.leanDeg).toBeCloseTo(35, 0);
@@ -326,7 +326,7 @@ describe('correctShinDepth', () => {
 
   it('2D の脛の長さがコマごとにぶれても、補正後の脛の傾きは前後にぶらつかない', () => {
     const n = 60;
-    const base = (0.45 * 0.985 * Math.cos((30 * Math.PI) / 180)) / 1.14;
+    const base = (0.45 * 0.985 * Math.cos((30 * Math.PI) / 180)) / 1.2;
     const { raw, input, valid } = legScene(n, base, false);
     // 足首の 2D 位置だけを、検出のぶれを模して ±4% ずつ交互にずらす
     for (let i = 0; i < n; i += 1) {
