@@ -11,7 +11,7 @@
 
 import type { AnalyzedRun } from '../types';
 import { resolveModelUrl } from './modelLoader';
-import { buildLiftSequence, buildPoseTrack, type PoseTrack } from './pose3d';
+import { buildLiftSequence, buildPoseTrack, correctShinDepth, type PoseTrack } from './pose3d';
 import type { LiftWorkerRequest, LiftWorkerResponse } from './liftWorker';
 
 /** 2D→3D 変換モデルのファイル名（scripts/export-lifter-onnx.py で公式重みから生成する）。 */
@@ -64,6 +64,7 @@ function runWorkerLift(
   if (!seq) return Promise.reject(new Error('3D 化に使える骨格が検出されたコマがありません。'));
   if (signal.aborted) return Promise.reject(new DOMException('中止しました。', 'AbortError'));
 
+  const input2D = seq.input;
   const worker = new Worker(new URL('./liftWorker.ts', import.meta.url), { type: 'module' });
   return new Promise<PoseTrack>((resolve, reject) => {
     const finish = () => {
@@ -81,7 +82,7 @@ function runWorkerLift(
         onProgress(msg.done, msg.total);
       } else if (msg.type === 'done') {
         finish();
-        resolve(buildPoseTrack(seq, msg.output));
+        resolve(buildPoseTrack(seq, correctShinDepth(msg.output, input2D, seq.valid, seq.length)));
       } else {
         finish();
         reject(new Error(msg.message));
@@ -94,11 +95,11 @@ function runWorkerLift(
     const req: LiftWorkerRequest = {
       type: 'run',
       modelUrl: resolveModelUrl(LIFTER_MODEL_FILE),
-      // seq.input は buildPoseTrack で使わないので、コピーせず Worker へ移譲する
-      input: seq.input,
+      // 2D 入力は脛の補正（correctShinDepth）でも使うので、複製を Worker へ移譲する
+      input: input2D.slice(),
       length: seq.length,
     };
-    worker.postMessage(req, [seq.input.buffer]);
+    worker.postMessage(req, [req.input.buffer]);
   });
 }
 

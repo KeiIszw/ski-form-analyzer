@@ -9,8 +9,9 @@
  *   1. `buildLiftSequence`: 解析結果（33点ランドマーク、不定間隔）を H36M 17関節へ変換し、
  *      LIFT_TARGET_FPS の等間隔列へ補間し、人物中心・身長基準で正規化する。
  *   2. `planLiftWindows` / `mergeWindowOutputs`: 27フレーム窓へ分割して推論し、重なりを三角重みで合成する。
- *   3. `buildPoseTrack`: 骨の長さをラン全体の中央値で固定した表示用 3D 骨格列（メートル、y 上向き）へ変換する。
- *   4. `rotateSubtree` / `computePose3DMetrics`: 3D タブでの関節ドラッグと角度表示に使う。
+ *   3. `correctShinDepth`: 正面・追い撮りで立ちすぎて出る脛の前傾を、2D での脛の縮み方から補正する。
+ *   4. `buildPoseTrack`: 骨の長さをラン全体の中央値で固定した表示用 3D 骨格列（メートル、y 上向き）へ変換する。
+ *   5. `rotateSubtree` / `computePose3DMetrics`: 3D タブでの関節ドラッグと角度表示に使う。
  *
  * 座標系:
  *   - モデル入出力はカメラ座標（x 右、y 下、z 奥）。
@@ -387,6 +388,137 @@ function norm(v: Vec3): number {
 function readJoint(arr: Float32Array, frame: number, joint: number): Vec3 {
   const o = (frame * 17 + joint) * 3;
   return [arr[o], arr[o + 1], arr[o + 2]];
+}
+
+/** 脛の補正（正面撮り）で使う、標準的な「脛 ÷ 腿」の長さ比（H36M の関節間距離の比）。 */
+const SHIN_TO_THIGH_RATIO = 0.985;
+/**
+ * 脛の補正: 2D の長さ比に掛ける控えめ係数。1 より大きいほど脛を立て気味（前傾を小さめ）に推定する。
+ * 検出のぶれや体型差で前傾を過大に見積もり、後傾・棒立ちの滑りが上手そうに見えるのを防ぐため（合成検証で 1.06 を採用）。
+ */
+const SHIN_RATIO_MARGIN = 1.06;
+/** 脛の補正（追い撮り）: 体幅との比の較正で、脛がもっとも立ったコマでも残る前傾（度）。スキーブーツの前傾角の目安。 */
+const SHIN_MIN_LEAN_DEG = 15;
+/** 脛の補正: 2D の長さを時間方向に中央値で均す片側コマ数（25fps で ±0.08 秒）。 */
+const SHIN_SMOOTH_HALF = 2;
+/** 脛の補正（追い撮り）: 体幅の移動最大値をとる片側コマ数（25fps で ±1 秒）。ターン中のヨーで体幅が縮むのを避ける。 */
+const BODY_WIDTH_MAX_HALF = 25;
+
+function dist2D(a: Float32Array, frame: number, j: number, k: number): number {
+  const oa = (frame * 17 + j) * 3;
+  const ob = (frame * 17 + k) * 3;
+  return Math.hypot(a[oa] - a[ob], a[oa + 1] - a[ob + 1]);
+}
+
+/** 有効コマだけで ±half コマの中央値をとる（無効コマは元の値のまま）。 */
+function movingMedian(values: Float32Array, valid: Uint8Array, half: number): Float32Array {
+  const out = Float32Array.from(values);
+  for (let i = 0; i < values.length; i += 1) {
+    if (!valid[i]) continue;
+    const w: number[] = [];
+    for (let m = Math.max(0, i - half); m <= Math.min(values.length - 1, i + half); m += 1) if (valid[m]) w.push(values[m]);
+    out[i] = median(w);
+  }
+  return out;
+}
+
+/**
+ * 正面撮り・追い撮りで、3D 化モデルが脛を立てすぎる（上手な人の前傾した脛が棒立ちに近く出る）のを、
+ * 2D 映像での脛の見かけの縮み方から補正する。脛（膝→足首）の向きだけを直し、長さと他の骨は変えない。
+ *
+ * 背景: 正面・背面から撮ると脛の前後の傾きはカメラの奥行き方向になり、モデルは平均的な姿勢へ寄せてしまう
+ * （合成スキー動作で、上手な姿勢の脛が約 25° 立って出た）。一方、脛が奥行き方向へ傾くほど 2D では短く映るので、
+ * 長さの基準があれば傾きの大きさを計算できる。
+ *   - 正面寄り: 同じ脚の腿の 2D 長さを基準にする（腿の奥行き成分はモデルの値を使う）。縮尺が要らない。
+ *   - 背面寄り: 腰幅＋肩幅（正対していれば縮まない）を基準にし、脛がもっとも立ったコマを SHIN_MIN_LEAN_DEG とみなして較正する。
+ *   - 真横寄り: 前後の傾きは 2D にそのまま映り、モデルも正確なので補正しない（向きに応じて滑らかに効きを弱める）。
+ * 前後の向き（符号）は「膝が足首より体の前方」とする。スキーブーツを履いていれば脛は必ず前傾するため。
+ * 大きさは 2D の縮みだけから決めるので、脛が立った滑りは立ったまま表示される（上手な姿勢に寄せる補正ではない）。
+ *
+ * @param raw モデル出力 [length, 17, 3]（カメラ座標、y 下・z 奥）。変更しない。
+ * @param input モデルへの 2D 入力 [length, 17, 3]（正規化座標 x, y と信頼度）。
+ * @returns 脛を補正したモデル出力の複製。
+ */
+export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: Uint8Array, length: number): Float32Array {
+  const out = Float32Array.from(raw);
+  if (length === 0) return out;
+
+  // 体幅（腰幅＋肩幅、2D）の移動最大値
+  const width = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) {
+    width[i] = dist2D(input, i, H36M.L_HIP, H36M.R_HIP) + dist2D(input, i, H36M.L_SHOULDER, H36M.R_SHOULDER);
+  }
+  const widthMax = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) {
+    let mx = 0;
+    for (let m = Math.max(0, i - BODY_WIDTH_MAX_HALF); m <= Math.min(length - 1, i + BODY_WIDTH_MAX_HALF); m += 1) {
+      if (valid[m] && width[m] > mx) mx = width[m];
+    }
+    widthMax[i] = mx;
+  }
+
+  const legs = [
+    [H36M.R_HIP, H36M.R_KNEE, H36M.R_ANKLE],
+    [H36M.L_HIP, H36M.L_KNEE, H36M.L_ANKLE],
+  ] as const;
+  for (const [hip, knee, ankle] of legs) {
+    const shin2D = new Float32Array(length);
+    const thigh2D = new Float32Array(length);
+    for (let i = 0; i < length; i += 1) {
+      shin2D[i] = dist2D(input, i, knee, ankle);
+      thigh2D[i] = dist2D(input, i, hip, knee);
+    }
+    const shin = movingMedian(shin2D, valid, SHIN_SMOOTH_HALF);
+    const thigh = movingMedian(thigh2D, valid, SHIN_SMOOTH_HALF);
+
+    // 追い撮り用の較正: 脛 ÷ 体幅 の上位 5% を「脛がもっとも立ったコマ」とみなす
+    const ratios: number[] = [];
+    for (let i = 0; i < length; i += 1) if (valid[i] && widthMax[i] > 0) ratios.push(shin[i] / widthMax[i]);
+    ratios.sort((a, b) => a - b);
+    const p95 = ratios.length ? ratios[Math.floor(0.95 * (ratios.length - 1))] : 0;
+    const shinPerWidth = p95 / Math.cos((SHIN_MIN_LEAN_DEG * Math.PI) / 180);
+
+    for (let i = 0; i < length; i += 1) {
+      if (!valid[i]) continue;
+      const hp = readJoint(raw, i, hip);
+      const kn = readJoint(raw, i, knee);
+      const an = readJoint(raw, i, ankle);
+      // 被写体の前方（水平）= 右腰→左腰 × 上向き (0,-1,0) = (lr.z, 0, -lr.x)
+      const lr = sub(readJoint(raw, i, H36M.L_HIP), readJoint(raw, i, H36M.R_HIP));
+      const fx = lr[2];
+      const fz = -lr[0];
+      const fn = Math.hypot(fx, fz);
+      if (fn < 1e-9) continue;
+      const facing = fz / fn; // -1: カメラへ正対（正面撮り）、+1: 背中を向ける（追い撮り）
+      const weight = Math.min(1, Math.max(0, (Math.abs(facing) - 0.5) / 0.3));
+      if (weight <= 0) continue;
+
+      const v = sub(an, kn);
+      const len = norm(v);
+      if (len < 1e-9) continue;
+      let inPlaneRatio: number;
+      if (facing < 0) {
+        const t = sub(kn, hp);
+        const tLen = norm(t);
+        if (tLen < 1e-9 || thigh[i] < 1e-9) continue;
+        const thighInPlane = Math.sqrt(Math.max(0, 1 - (t[2] / tLen) ** 2));
+        inPlaneRatio = ((shin[i] / thigh[i]) * thighInPlane) / SHIN_TO_THIGH_RATIO;
+      } else {
+        if (shinPerWidth <= 0 || widthMax[i] <= 0) continue;
+        inPlaneRatio = shin[i] / (shinPerWidth * widthMax[i]);
+      }
+      const r = Math.min(1, inPlaneRatio * SHIN_RATIO_MARGIN);
+      const depth = Math.sqrt(1 - r * r);
+      const xyLen = Math.hypot(v[0], v[1]);
+      if (xyLen < 1e-9) continue;
+      // 膝が足首より前方 → 正面撮りでは足首が奥（+z）、追い撮りでは手前（-z）
+      const sign = facing < 0 ? 1 : -1;
+      const corrected: Vec3 = [(v[0] / xyLen) * len * r, (v[1] / xyLen) * len * r, sign * len * depth];
+      const o = (i * 17 + ankle) * 3;
+      for (let c = 0; c < 3; c += 1) out[o + c] = kn[c] + (1 - weight) * v[c] + weight * corrected[c];
+    }
+  }
+  return out;
 }
 
 /**
