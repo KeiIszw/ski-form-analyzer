@@ -14,6 +14,7 @@ import {
   LIFT_WINDOW_FRAMES,
   buildLiftSequence,
   buildPoseTrack,
+  correctShinDepth,
   computePose3DMetrics,
   extractWindow,
   frameIndexAtTime,
@@ -268,5 +269,87 @@ describe('samplePoseAtTime', () => {
     expect(samplePoseAtTime(track, 3.0)).toBeNull();
     const invalidTrack = { ...track, valid: Uint8Array.of(0, 0) };
     expect(samplePoseAtTime(invalidTrack, 2 + 0.3 / 25)).toBeNull();
+  });
+});
+
+describe('correctShinDepth', () => {
+  /**
+   * 脚だけの簡単な姿勢を n コマ並べる。腿は鉛直、モデル出力の脛も鉛直（奥行き 0）だが、
+   * 2D 入力の脛は shin2D の長さに縮んで映っている（＝本当は奥行き方向へ傾いている）状況を作る。
+   * hipsAlongZ: true なら左右の腰がカメラの奥行き方向に並ぶ（真横撮り）。
+   */
+  function legScene(n: number, shin2D: number, hipsAlongZ: boolean) {
+    const raw = new Float32Array(n * 51);
+    const input = new Float32Array(n * 51);
+    const set = (arr: Float32Array, i: number, j: number, v: [number, number, number]) => arr.set(v, (i * 17 + j) * 3);
+    for (let i = 0; i < n; i += 1) {
+      const rHip: [number, number, number] = hipsAlongZ ? [0, 0, -0.1] : [-0.1, 0, 0];
+      const lHip: [number, number, number] = hipsAlongZ ? [0, 0, 0.1] : [0.1, 0, 0];
+      for (const [hip, knee, ankle, base] of [
+        [1, 2, 3, rHip],
+        [4, 5, 6, lHip],
+      ] as const) {
+        set(raw, i, hip, base);
+        set(raw, i, knee, [base[0], 0.45, base[2]]);
+        set(raw, i, ankle, [base[0], 0.89, base[2]]);
+        set(input, i, hip, [base[0], 0, 1]);
+        set(input, i, knee, [base[0], 0.45, 1]);
+        set(input, i, ankle, [base[0], 0.45 + shin2D, 1]);
+      }
+      set(input, i, 11, [0.16, -0.48, 1]);
+      set(input, i, 14, [-0.16, -0.48, 1]);
+    }
+    return { raw, input, valid: new Uint8Array(n).fill(1) };
+  }
+  /** 右脚の脛の、鉛直からの傾き（度）と足首の奥行き方向の向き。 */
+  function shinLean(out: Float32Array) {
+    const k = [out[2 * 3], out[2 * 3 + 1], out[2 * 3 + 2]];
+    const a = [out[3 * 3], out[3 * 3 + 1], out[3 * 3 + 2]];
+    const v = [a[0] - k[0], a[1] - k[1], a[2] - k[2]];
+    return { leanDeg: (Math.atan2(Math.abs(v[2]), v[1]) * 180) / Math.PI, depthSign: Math.sign(v[2]), len: Math.hypot(v[0], v[1], v[2]) };
+  }
+
+  it('正面撮りで 2D の脛が縮んでいれば、その分だけ前傾させる（膝が手前・足首が奥）', () => {
+    // 2D の脛 / 腿 の比が「35° 前傾」に相当するよう作る（正面撮りの控えめ係数 1.2 と脛/腿の比 0.985 を織り込む）
+    const shin2D = (0.45 * 0.985 * Math.cos((35 * Math.PI) / 180)) / 1.2;
+    const { raw, input, valid } = legScene(30, shin2D, false);
+    const res = shinLean(correctShinDepth(raw, input, valid, 30));
+    expect(res.leanDeg).toBeCloseTo(35, 0);
+    expect(res.depthSign).toBe(1);
+    expect(res.len).toBeCloseTo(0.44, 5);
+  });
+
+  it('正面撮りで 2D の脛が縮んでいなければ（脛が立っていれば）立ったままにする', () => {
+    const { raw, input, valid } = legScene(30, 0.45 * 0.985, false);
+    expect(shinLean(correctShinDepth(raw, input, valid, 30)).leanDeg).toBeLessThan(1);
+  });
+
+  it('2D の脛の長さがコマごとにぶれても、補正後の脛の傾きは前後にぶらつかない', () => {
+    const n = 60;
+    const base = (0.45 * 0.985 * Math.cos((30 * Math.PI) / 180)) / 1.2;
+    const { raw, input, valid } = legScene(n, base, false);
+    // 足首の 2D 位置だけを、検出のぶれを模して ±4% ずつ交互にずらす
+    for (let i = 0; i < n; i += 1) {
+      for (const [knee, ankle] of [
+        [2, 3],
+        [5, 6],
+      ]) {
+        const ko = (i * 17 + knee) * 3 + 1;
+        const ao = (i * 17 + ankle) * 3 + 1;
+        input[ao] = input[ko] + base * (i % 2 === 0 ? 1.04 : 0.96);
+      }
+    }
+    const out = correctShinDepth(raw, input, valid, n);
+    const leans: number[] = [];
+    for (let i = 0; i < n; i += 1) leans.push(shinLean(out.subarray(i * 51, i * 51 + 51)).leanDeg);
+    // 端（平均の窓が片側だけになるコマ）を除き、隣のコマとの差が 1° 未満
+    for (let i = 8; i < n - 8; i += 1) expect(Math.abs(leans[i] - leans[i - 1])).toBeLessThan(1);
+    expect(leans[n / 2]).toBeGreaterThan(20);
+  });
+
+  it('真横撮りでは補正しない', () => {
+    const { raw, input, valid } = legScene(30, 0.2, true);
+    const out = correctShinDepth(raw, input, valid, 30);
+    expect(Array.from(out)).toEqual(Array.from(raw));
   });
 });
