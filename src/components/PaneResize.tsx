@@ -15,8 +15,11 @@ import React, { useCallback, useRef, useState } from 'react';
 const MIN_PANE_HEIGHT_PX = 140;
 /** ウィンドウの高さの上限（画面の高さに対する割合）。 */
 const MAX_PANE_HEIGHT_RATIO = 0.92;
-/** 既定の高さ（CSS 式）。解析タブの動画と同じく画面高の 62%。 */
-export const DEFAULT_PANE_HEIGHT_CSS = '62dvh';
+/**
+ * 既定の高さ（CSS 式）。比較タブのウィンドウは大きく見たいという要望から画面高の 78%
+ * （解析タブの動画は 62%）。縦長の動画で効き、横長の動画は列の幅が上限になる。
+ */
+export const DEFAULT_PANE_HEIGHT_CSS = '78dvh';
 
 /** ウィンドウの高さ（未調整なら null）と、つまみに渡す操作関数を返す。 */
 export function usePaneHeight(): {

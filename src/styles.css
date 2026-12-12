@@ -1054,7 +1054,12 @@ input[type='range'] {
     grid-template-columns: repeat(5, 1fr);
   }
 
-  /* 左列 | 仕切り | 右列。左列の割合は CompareTab が --compare-left で渡す */
+
+}
+
+/* 比較タブ: 横に並べるのは十分な横幅がある時だけ（iPad の縦向きなどは縦に並べて各ウィンドウを大きくする）。
+   左列 | 仕切り | 右列。左列の割合は CompareTab が --compare-left で渡す */
+@media (min-width: 1024px), (min-width: 760px) and (orientation: landscape) {
   .compare-grid {
     grid-template-columns: minmax(0, var(--compare-left, 50%)) 10px minmax(0, 1fr);
     column-gap: 2px;
@@ -1063,6 +1068,11 @@ input[type='range'] {
   .compare-splitter {
     display: block;
   }
+}
+
+/* 比較タブ表示中は横幅の上限を広げる（PC で2つのウィンドウを大きく並べるため） */
+.app-main.is-wide {
+  max-width: 1800px;
 }
 
 /* 3D 姿勢タブ: three.js のキャンバスを入れる枠と、その上に重ねる案内表示 */

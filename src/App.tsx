@@ -110,7 +110,8 @@ export const App: React.FC = () => {
         </button>
       </nav>
 
-      <main className="app-main">
+      {/* 比較タブは2つのウィンドウを並べるので、PC の広い画面では横幅の上限を広げて大きく表示する */}
+      <main className={`app-main ${activeTab === 'compare' ? 'is-wide' : ''}`}>
         <div
           style={{
             display: activeTab === 'analyze' ? 'flex' : 'none',
