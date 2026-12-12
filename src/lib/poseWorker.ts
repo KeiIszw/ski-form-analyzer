@@ -73,8 +73,6 @@ export type PoseWorkerResponse =
       activeBox: DetectedBox | null;
       detectedThisFrame: boolean;
       usedDetector: boolean;
-      /** このコマで ONNX モデルの計算（session.run）にかかった時間（ミリ秒）。前処理の遅さと切り分けるため。 */
-      modelRunMs: number;
     }
   | {
       type: 'error';
@@ -188,12 +186,10 @@ async function runDetectorOnRoi(
   );
 
   try {
-    const runStartMs = performance.now();
     const results = await detector.run({
       [imgInputName]: imgTensor,
       [sizeInputName]: sizeTensor,
     });
-    modelRunMsThisFrame += performance.now() - runStartMs;
     const labelsTensor = results[labelsOutName];
     const boxesTensor = results[boxesOutName];
     const scoresTensor = results[scoresOutName];
@@ -260,9 +256,7 @@ async function runPoseOnBox(
   ]);
 
   try {
-    const runStartMs = performance.now();
     const poseResults = await pose.run({ [poseInputName]: poseTensor });
-    modelRunMsThisFrame += performance.now() - runStartMs;
     if (poseKind === 'vitpose') {
       const hmName = pose.outputNames[0] ?? 'heatmaps';
       const hmTensor = poseResults[hmName];
@@ -308,9 +302,6 @@ async function runPoseOnBox(
 }
 
 /** 1フレームの ImageBitmap に対して追尾 ROI 検出（または骨格追尾省略）→ 骨格推定を実行する。 */
-/** 処理中のコマで session.run にかかった累計時間（ミリ秒）。直列キューで1コマずつ処理するので共有変数で足りる。 */
-let modelRunMsThisFrame = 0;
-
 async function inferFrameInWorker(req: Extract<PoseWorkerRequest, { type: 'infer' }>): Promise<{
   landmarks: LandmarkPoint[] | null;
   activeBox: DetectedBox | null;
@@ -419,7 +410,6 @@ self.onmessage = (event: MessageEvent<PoseWorkerRequest>) => {
         const msg: PoseWorkerResponse = { type: 'init-ok', id: req.id };
         self.postMessage(msg);
       } else {
-        modelRunMsThisFrame = 0;
         const out = await inferFrameInWorker(req);
         const msg: PoseWorkerResponse = {
           type: 'infer-ok',
@@ -428,7 +418,6 @@ self.onmessage = (event: MessageEvent<PoseWorkerRequest>) => {
           activeBox: out.activeBox,
           detectedThisFrame: out.detectedThisFrame,
           usedDetector: out.usedDetector,
-          modelRunMs: modelRunMsThisFrame,
         };
         self.postMessage(msg);
       }

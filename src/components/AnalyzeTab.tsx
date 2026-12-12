@@ -1708,19 +1708,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
               <span>フォーム解析サマリー</span>
               <span className="muted">検出率 {currentRun.summary.detectionRatePct}%</span>
             </div>
-            {currentRun.perf && (
-              <div className="muted analysis-perf-note">
-                解析 {currentRun.perf.totalSec.toFixed(1)} 秒（{currentRun.perf.frameCount} コマ、1コマあたり
-                動画の読み出し待ち {Math.round(currentRun.perf.avgFrameReadMs)} ms ・ AI 推論{' '}
-                {Math.round(currentRun.perf.avgInferMs)} ms
-                {currentRun.perf.avgModelRunMs !== undefined &&
-                  `（うちモデル計算 ${Math.round(currentRun.perf.avgModelRunMs)} ms）`}
-                、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒
-                {(currentRun.perf.hiddenSec ?? 0) >= 1 &&
-                  `、画面ロック・アプリ切り替えで隠れていた時間 ${currentRun.perf.hiddenSec!.toFixed(0)} 秒`}
-                ）
-              </div>
-            )}
             <div className="metrics-grid">
               <div className="metric-box">
                 <div className="metric-label">ターン数</div>
@@ -1766,42 +1753,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
             </div>
           </div>
 
-          {currentRun.turns.length > 0 && (
-            <div className="card">
-              <div className="card-title">
-                <span>検出ターン一覧（{currentRun.turns.length} ターン）</span>
-              </div>
-              <div className="turn-grid">
-                {currentRun.turns.map((turn) => (
-                  <div key={turn.id} className="turn-card">
-                    <div className="row-between">
-                      <span
-                        className={turn.direction === 'left' ? 'turn-dir-left' : 'turn-dir-right'}
-                      >
-                        #{turn.id} {turn.direction === 'left' ? '左ターン' : '右ターン'}
-                      </span>
-                      <span className="muted">{turn.durationSec}s</span>
-                    </div>
-                    <div className="muted">
-                      最大内傾 {turn.maxInclinationDeg}° / 外向傾 {turn.avgAngulationDeg}°
-                    </div>
-                    <div className="muted">
-                      最小膝角 左 {turn.minLeftKneeAngleDeg}° / 右 {turn.minRightKneeAngleDeg}°
-                    </div>
-                    <div className="row" style={{ marginTop: 4 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => seekTo(turn.peakSec)}
-                      >
-                        ピークを見る
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </>
       )}
     </>

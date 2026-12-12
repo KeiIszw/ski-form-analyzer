@@ -180,27 +180,4 @@ export interface AnalyzedRun {
   summary: RunSummary;
   /** 指標から生成したコーチング提案一覧。 */
   coaching: CoachingItem[];
-  /** 解析にかかった時間の内訳。端末ごとの遅さの原因（動画の読み出しか AI 推論か）を見分けるために表示する。 */
-  perf?: AnalysisPerf;
-}
-
-/** 1回の解析の所要時間の内訳。 */
-export interface AnalysisPerf {
-  /** モデル読み込みからターン集計までの合計（秒）。 */
-  totalSec: number;
-  /** AI モデルの読み込み・初期化にかかった時間（秒）。2回目以降はほぼ 0。 */
-  modelLoadSec: number;
-  /** 解析したコマ数。 */
-  frameCount: number;
-  /** 1コマあたりの、コマの読み出し（シーク・デコード）を待った平均時間（ミリ秒）。推論と重なった分は含まない。 */
-  avgFrameReadMs: number;
-  /** 1コマあたりの AI 推論の平均時間（ミリ秒）。 */
-  avgInferMs: number;
-  /**
-   * avgInferMs のうち ONNX モデルの計算だけの平均時間（ミリ秒、Worker 経路のみ）。
-   * 残りは画像の切り出し・画素の読み出し・転送で、ブラウザのプライバシー保護（Canvas 読み出しへのノイズ付加等）で遅くなり得る。
-   */
-  avgModelRunMs?: number;
-  /** 解析中に画面ロック・アプリ切り替えでページが隠れていた時間（秒）。iPhone ではこの間の処理が大きく遅くなる。 */
-  hiddenSec?: number;
 }
