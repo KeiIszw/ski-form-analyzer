@@ -16,6 +16,7 @@ import type {
   TurnSegment,
 } from '../types';
 import { getDevicePerformanceProfile } from '../lib/device';
+import { holdScreenWakeLock } from '../lib/wakeLock';
 import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
@@ -765,6 +766,8 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
     setIsAnalyzing(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    // 解析中は画面の自動ロックを止める（ロックされると iPhone は処理を大きく遅くする）
+    const releaseWakeLock = await holdScreenWakeLock();
 
     const settings: AnalysisSettings = {
       startSec,
@@ -806,6 +809,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         );
       }
     } finally {
+      releaseWakeLock();
       if (abortRef.current === controller) {
         setIsAnalyzing(false);
         abortRef.current = null;
@@ -1678,6 +1682,11 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     <div className="progress-track">
                       <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
                     </div>
+                    {deviceProfile.isMobile && (
+                      <div className="muted" style={{ marginTop: 6 }}>
+                        解析中は画面を開いたままにしてください。画面ロックやほかのアプリへの切り替えで、解析が何倍も遅くなります。
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1706,7 +1715,10 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                 {Math.round(currentRun.perf.avgInferMs)} ms
                 {currentRun.perf.avgModelRunMs !== undefined &&
                   `（うちモデル計算 ${Math.round(currentRun.perf.avgModelRunMs)} ms）`}
-                、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒）
+                、モデル読み込み {currentRun.perf.modelLoadSec.toFixed(1)} 秒
+                {(currentRun.perf.hiddenSec ?? 0) >= 1 &&
+                  `、画面ロック・アプリ切り替えで隠れていた時間 ${currentRun.perf.hiddenSec!.toFixed(0)} 秒`}
+                ）
               </div>
             )}
             <div className="metrics-grid">

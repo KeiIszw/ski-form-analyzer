@@ -854,354 +854,371 @@ export async function analyzeVideoRange(
   const poseUrl = resolveModelUrl(spec.fileName);
   const useWorker = supportsWorkerInference();
   const analysisStartMs = performance.now();
-
-  onProgress({
-    phase: 'loading-model',
-    percent: 5,
-    message: `AIモデル（${spec.label}）を読み込み中…`,
-  });
-
-  let fallbackSessions: { detector: ort.InferenceSession; pose: ort.InferenceSession } | null = null;
-  if (useWorker) {
-    await workerClient.init(detectorUrl, poseUrl, spec.kind, signal);
-  } else {
-    const [detector, pose] = await Promise.all([
-      getFallbackSession(detectorUrl),
-      getFallbackSession(poseUrl),
-    ]);
-    fallbackSessions = { detector, pose };
-  }
-
-  if (signal?.aborted) {
-    throw new DOMException('解析がキャンセルされました。', 'AbortError');
-  }
-  const modelLoadSec = (performance.now() - analysisStartMs) / 1000;
-
-  onProgress({
-    phase: 'loading-model',
-    percent: 8,
-    message: '動画フレームをデコード準備中…',
-  });
-
-  // 既存 <video> が同一 URL であればデコード完了を待って再利用し、多重デコーダ生成を避ける
-  const existingSrc = existingVideo?.getAttribute('src') ?? '';
-  const existingMatchesUrl = Boolean(
-    existingVideo &&
-      (existingVideo.currentSrc.startsWith(videoUrl) || existingSrc.startsWith(videoUrl)),
-  );
-  const canReuseExisting =
-    existingMatchesUrl && existingVideo ? await waitVideoReady(existingVideo, 6000, signal) : false;
-
-  let video: HTMLVideoElement;
-  let disposeVideo: () => void;
-
-  if (canReuseExisting && existingVideo) {
-    existingVideo.pause();
-    video = existingVideo;
-    disposeVideo = () => {
-      video.pause();
-    };
-  } else {
-    const loaded = await loadAnalysisVideoElement(videoUrl, signal);
-    video = loaded.video;
-    disposeVideo = loaded.dispose;
-  }
-
+  // 画面ロックやアプリ切り替えでページが隠れていた時間を測る（iPhone はその間の処理を大きく遅くするため）
+  let hiddenMs = 0;
+  let hiddenSinceMs: number | null = document.visibilityState === 'hidden' ? analysisStartMs : null;
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      hiddenSinceMs ??= performance.now();
+    } else if (hiddenSinceMs !== null) {
+      hiddenMs += performance.now() - hiddenSinceMs;
+      hiddenSinceMs = null;
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
   try {
-    const profile = getDevicePerformanceProfile();
-    const origWidth = video.videoWidth || 640;
-    const origHeight = video.videoHeight || 360;
-    // 4K 動画等のスマホメモリ圧迫を防ぎつつ、iOS Safari の createImageBitmap(video, resize) 未対応や
-    // 縦動画回転メタデータ無視を回避するため、メインスレッドの軽量作業 Canvas 経由で確実に縮小・回転反映する
-    const inferScale = Math.min(1, profile.maxInferenceLongEdge / Math.max(origWidth, origHeight));
-    const inferWidth = Math.max(16, Math.round(origWidth * inferScale));
-    const inferHeight = Math.max(16, Math.round(origHeight * inferScale));
-
-    let captureCanvas: HTMLCanvasElement | null = null;
-    let captureCtx: CanvasRenderingContext2D | null = null;
-    if (useWorker) {
-      captureCanvas = document.createElement('canvas');
-      captureCanvas.width = inferWidth;
-      captureCanvas.height = inferHeight;
-      captureCtx = captureCanvas.getContext('2d');
-      if (!captureCtx) {
-        throw new Error('フレーム転送用 Canvas コンテキストを初期化できませんでした。');
-      }
-    }
-
-    // フォールバック経路のみメインスレッド作業用 Canvas を確保する
-    let detCanvas: HTMLCanvasElement | null = null;
-    let detCtx: CanvasRenderingContext2D | null = null;
-    let cropCtx: CanvasRenderingContext2D | null = null;
-    if (!useWorker) {
-      detCanvas = document.createElement('canvas');
-      detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
-      detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
-      detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
-
-      const cropCanvas = document.createElement('canvas');
-      cropCanvas.width = RTMPOSE_INPUT_WIDTH;
-      cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
-      cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-
-      if (!detCtx || !cropCtx) {
-        throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
-      }
-    }
-
-    const startSec = Math.max(0, settings.startSec);
-    const endSec = Math.min(video.duration, Math.max(startSec + 0.5, settings.endSec));
-    const stepSec = 1 / Math.max(4, settings.sampleFps);
-    const timestamps: number[] = [];
-    for (let t = startSec; t <= endSec + 1e-4; t += stepSec) {
-      timestamps.push(Math.min(t, endSec));
-    }
-
-    const frames: FrameMetrics[] = [];
-    let thumbnailDataUrl = '';
-    const thumbIndex = Math.floor(timestamps.length * 0.35);
-
-    let prevBox: DetectedBox | null = null;
-    let prevCenter: { x: number; y: number } | null = null;
-    let velocityPx = { vx: 0, vy: 0 };
-    let prevLandmarks: LandmarkPoint[] | null = null;
-    let framesSinceDetector = 0;
-    let missedCount = 0;
-    let detBuffer: Float32Array | undefined;
-    let poseBuffer: Float32Array | undefined;
-    const loopStartMs = performance.now();
-    /** 端末ごとの遅さの内訳を調べるための累計時間（ミリ秒）。コマの読み出し待ちと AI 推論待ち。 */
-    let frameReadMs = 0;
-    let inferMs = 0;
-    let modelRunMs = 0;
-
-    /**
-     * 指定時刻へシークし、推論用に縮小したコマを ImageBitmap として取り出す（Worker 経路専用）。
-     * seeked + rVFC で実デコードフレームの正確な PTS を記録し、GOP 境界ズレ・旧フレーム誤取得を防ぐ。
-     * Canvas へ1度描画してから createImageBitmap することで、iOS Safari でも回転・リサイズ・実解像度が一致する。
-     */
-    const captureFrame = async (timeSec: number): Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> => {
-      const actualTimeSec = await seekVideoTo(video, timeSec, signal);
-      captureCtx!.drawImage(video, 0, 0, inferWidth, inferHeight);
-      const bitmap = await createImageBitmap(captureCanvas!);
-      return { actualTimeSec, bitmap };
-    };
-
-    /**
-     * 先読み中の次コマ。Worker が推論している間にメインスレッドで次のコマをシーク・取り出しておき、
-     * 「シーク → 推論 → シーク → 推論」の直列待ちを重ねて短縮する。
-     * iPhone の HEVC 動画はシーク1回ごとにキーフレームからのデコードが要り、推論と同程度の時間がかかるため効果が大きい。
-     */
-    let prefetched: Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> | null = null;
-
-    try {
-      for (let i = 0; i < timestamps.length; i += 1) {
-        if (signal?.aborted) {
-          throw new DOMException('解析がキャンセルされました。', 'AbortError');
-        }
-
-        const t = timestamps[i];
-        let actualTimeSec: number;
-        let capturedBitmap: ImageBitmap | null = null;
-        const readStartMs = performance.now();
-        if (useWorker) {
-          const captured = await (prefetched ?? captureFrame(t));
-          prefetched = null;
-          actualTimeSec = captured.actualTimeSec;
-          capturedBitmap = captured.bitmap;
-        } else {
-          actualTimeSec = await seekVideoTo(video, t, signal);
-        }
-        frameReadMs += performance.now() - readStartMs;
-
-        // サムネイルは <video> がこのコマにある間に作る（次コマの先読みでシーク位置が変わる前）
-        if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
-          thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
-        }
-        if (useWorker && i + 1 < timestamps.length) {
-          prefetched = captureFrame(timestamps[i + 1]);
-          // 推論側の失敗で await されないまま終わっても未処理の reject として報告させない
-          prefetched.catch(() => undefined);
-        }
-
-        // 直前骨格の信頼度が高い間は DEIMv2-N をスキップし、骨格から予測したクロップ枠で直接第2段を回す
-        let trackedBox: DetectedBox | null = null;
-        let skipDetector = false;
-        if (
-          useWorker &&
-          prevBox &&
-          prevLandmarks &&
-          framesSinceDetector < profile.detectorRefreshInterval - 1
-        ) {
-          trackedBox = estimateTrackingBoxFromLandmarks(
-            prevLandmarks,
-            inferWidth,
-            inferHeight,
-            prevBox,
-            velocityPx,
-          );
-          if (trackedBox) {
-            skipDetector = true;
-          }
-        }
-
-        let stepOut: FrameInferenceOutput;
-        let usedWidth = inferWidth;
-        let usedHeight = inferHeight;
-        const inferStartMs = performance.now();
-        if (useWorker && capturedBitmap) {
-          const bitmap = capturedBitmap;
-          usedWidth = bitmap.width || inferWidth;
-          usedHeight = bitmap.height || inferHeight;
-          const sizeMatches = usedWidth === inferWidth && usedHeight === inferHeight;
-          stepOut = await workerClient.inferFrame({
-            detectorUrl,
-            poseUrl,
-            poseKind: spec.kind,
-            bitmap,
-            origWidth: usedWidth,
-            origHeight: usedHeight,
-            prevBox: skipDetector && trackedBox && sizeMatches ? trackedBox : sizeMatches ? prevBox : null,
-            missedCount,
-            targetHintNorm: settings.initialTargetPoint ?? null,
-            skipDetector: skipDetector && sizeMatches,
-            signal,
-          });
-        } else {
-          usedWidth = origWidth;
-          usedHeight = origHeight;
-          const fb = await inferFrameFallback({
-            detector: fallbackSessions!.detector,
-            pose: fallbackSessions!.pose,
-            poseKind: spec.kind,
-            source: video,
-            origWidth,
-            origHeight,
-            detCanvas: detCanvas!,
-            detCtx: detCtx!,
-            cropCtx: cropCtx!,
-            prevBox,
-            missedCount,
-            targetHintNorm: settings.initialTargetPoint ?? null,
-            detBuffer,
-            poseBuffer,
-          });
-          detBuffer = fb.detBuffer;
-          poseBuffer = fb.poseBuffer;
-          stepOut = fb;
-        }
-        inferMs += performance.now() - inferStartMs;
-        modelRunMs += stepOut.modelRunMs ?? 0;
-
-        if (stepOut.detectedThisFrame && stepOut.activeBox) {
-          const nextCenter = {
-            x: (stepOut.activeBox.x1 + stepOut.activeBox.x2) * 0.5,
-            y: (stepOut.activeBox.y1 + stepOut.activeBox.y2) * 0.5,
-          };
-          if (prevCenter) {
-            velocityPx = {
-              vx: nextCenter.x - prevCenter.x,
-              vy: nextCenter.y - prevCenter.y,
-            };
-          }
-          prevCenter = nextCenter;
-          prevBox = stepOut.activeBox;
-          prevLandmarks = stepOut.landmarks;
-          missedCount = 0;
-          framesSinceDetector = stepOut.usedDetector ? 0 : framesSinceDetector + 1;
-        } else if (stepOut.activeBox) {
-          missedCount += 1;
-          prevLandmarks = null;
-          framesSinceDetector = profile.detectorRefreshInterval;
-        } else {
-          prevBox = null;
-          prevCenter = null;
-          velocityPx = { vx: 0, vy: 0 };
-          prevLandmarks = null;
-          missedCount = 0;
-          framesSinceDetector = profile.detectorRefreshInterval;
-        }
-
-        const frameMetric = computeFrameMetrics(
-          stepOut.landmarks,
-          actualTimeSec,
-          settings.cameraView ?? 'front',
-        );
-        if (stepOut.activeBox) {
-          frameMetric.bbox = {
-            x: Math.round((stepOut.activeBox.x1 / usedWidth) * 10000) / 10000,
-            y: Math.round((stepOut.activeBox.y1 / usedHeight) * 10000) / 10000,
-            width:
-              Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / usedWidth) * 10000) / 10000,
-            height:
-              Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / usedHeight) * 10000) / 10000,
-          };
-        }
-        frames.push(frameMetric);
-
-        const done = i + 1;
-        const pct = 10 + Math.round((done / timestamps.length) * 85);
-        let etaLabel = '';
-        if (done >= 3 && done < timestamps.length) {
-          const avgMs = (performance.now() - loopStartMs) / done;
-          const remSec = Math.max(1, Math.round(((timestamps.length - done) * avgMs) / 1000));
-          etaLabel = `・残り約${remSec}秒`;
-        }
-        onProgress({
-          phase: 'analyzing',
-          percent: pct,
-          message: `${spec.label} 解析中 (${done} / ${timestamps.length}${etaLabel})`,
-        });
-
-        if (!useWorker) {
-          // フォールバック時のみ UI スレッドへ明示的に制御を返す
-          await new Promise<void>((r) => window.setTimeout(r, 16));
-        }
-      }
-    } finally {
-      // 中止・失敗で使われなかった先読みコマの ImageBitmap を解放する
-      const leftover: Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> | null = prefetched;
-      if (leftover) {
-        leftover.then((f) => f.bitmap.close()).catch(() => undefined);
-      }
-    }
-    const frameCount = Math.max(1, timestamps.length);
-
-    // 稀にシーク着地時刻が前後した場合でも補間・ターン検出が壊れないよう昇順に整える
-    frames.sort((a, b) => a.timeSec - b.timeSec);
 
     onProgress({
-      phase: 'finalizing',
-      percent: 98,
-      message: 'ターン自動検出を集計中…',
+      phase: 'loading-model',
+      percent: 5,
+      message: `AIモデル（${spec.label}）を読み込み中…`,
     });
 
-    const turns = detectTurns(frames);
-    const summary = summarizeRun(frames, turns);
-    const coaching = generateCoachingFeedback(summary);
+    let fallbackSessions: { detector: ort.InferenceSession; pose: ort.InferenceSession } | null = null;
+    if (useWorker) {
+      await workerClient.init(detectorUrl, poseUrl, spec.kind, signal);
+    } else {
+      const [detector, pose] = await Promise.all([
+        getFallbackSession(detectorUrl),
+        getFallbackSession(poseUrl),
+      ]);
+      fallbackSessions = { detector, pose };
+    }
 
-    return {
-      id: generateId(),
-      createdAt: new Date().toISOString(),
-      fileName,
-      rangeSec: { start: startSec, end: endSec },
-      videoSize: { width: origWidth, height: origHeight },
-      thumbnailDataUrl,
-      frames,
-      turns,
-      summary,
-      coaching,
-      perf: {
-        totalSec: (performance.now() - analysisStartMs) / 1000,
-        modelLoadSec,
-        frameCount: timestamps.length,
-        avgFrameReadMs: frameReadMs / frameCount,
-        avgInferMs: inferMs / frameCount,
-        avgModelRunMs: useWorker ? modelRunMs / frameCount : undefined,
-      },
-    };
+    if (signal?.aborted) {
+      throw new DOMException('解析がキャンセルされました。', 'AbortError');
+    }
+    const modelLoadSec = (performance.now() - analysisStartMs) / 1000;
+
+    onProgress({
+      phase: 'loading-model',
+      percent: 8,
+      message: '動画フレームをデコード準備中…',
+    });
+
+    // 既存 <video> が同一 URL であればデコード完了を待って再利用し、多重デコーダ生成を避ける
+    const existingSrc = existingVideo?.getAttribute('src') ?? '';
+    const existingMatchesUrl = Boolean(
+      existingVideo &&
+        (existingVideo.currentSrc.startsWith(videoUrl) || existingSrc.startsWith(videoUrl)),
+    );
+    const canReuseExisting =
+      existingMatchesUrl && existingVideo ? await waitVideoReady(existingVideo, 6000, signal) : false;
+
+    let video: HTMLVideoElement;
+    let disposeVideo: () => void;
+
+    if (canReuseExisting && existingVideo) {
+      existingVideo.pause();
+      video = existingVideo;
+      disposeVideo = () => {
+        video.pause();
+      };
+    } else {
+      const loaded = await loadAnalysisVideoElement(videoUrl, signal);
+      video = loaded.video;
+      disposeVideo = loaded.dispose;
+    }
+
+    try {
+      const profile = getDevicePerformanceProfile();
+      const origWidth = video.videoWidth || 640;
+      const origHeight = video.videoHeight || 360;
+      // 4K 動画等のスマホメモリ圧迫を防ぎつつ、iOS Safari の createImageBitmap(video, resize) 未対応や
+      // 縦動画回転メタデータ無視を回避するため、メインスレッドの軽量作業 Canvas 経由で確実に縮小・回転反映する
+      const inferScale = Math.min(1, profile.maxInferenceLongEdge / Math.max(origWidth, origHeight));
+      const inferWidth = Math.max(16, Math.round(origWidth * inferScale));
+      const inferHeight = Math.max(16, Math.round(origHeight * inferScale));
+
+      let captureCanvas: HTMLCanvasElement | null = null;
+      let captureCtx: CanvasRenderingContext2D | null = null;
+      if (useWorker) {
+        captureCanvas = document.createElement('canvas');
+        captureCanvas.width = inferWidth;
+        captureCanvas.height = inferHeight;
+        captureCtx = captureCanvas.getContext('2d');
+        if (!captureCtx) {
+          throw new Error('フレーム転送用 Canvas コンテキストを初期化できませんでした。');
+        }
+      }
+
+      // フォールバック経路のみメインスレッド作業用 Canvas を確保する
+      let detCanvas: HTMLCanvasElement | null = null;
+      let detCtx: CanvasRenderingContext2D | null = null;
+      let cropCtx: CanvasRenderingContext2D | null = null;
+      if (!useWorker) {
+        detCanvas = document.createElement('canvas');
+        detCanvas.width = DEIMV2_COCO_INPUT_SIZE;
+        detCanvas.height = DEIMV2_COCO_INPUT_SIZE;
+        detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+
+        const cropCanvas = document.createElement('canvas');
+        cropCanvas.width = RTMPOSE_INPUT_WIDTH;
+        cropCanvas.height = RTMPOSE_INPUT_HEIGHT;
+        cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+        if (!detCtx || !cropCtx) {
+          throw new Error('解析用 Canvas 2D コンテキストを初期化できませんでした。');
+        }
+      }
+
+      const startSec = Math.max(0, settings.startSec);
+      const endSec = Math.min(video.duration, Math.max(startSec + 0.5, settings.endSec));
+      const stepSec = 1 / Math.max(4, settings.sampleFps);
+      const timestamps: number[] = [];
+      for (let t = startSec; t <= endSec + 1e-4; t += stepSec) {
+        timestamps.push(Math.min(t, endSec));
+      }
+
+      const frames: FrameMetrics[] = [];
+      let thumbnailDataUrl = '';
+      const thumbIndex = Math.floor(timestamps.length * 0.35);
+
+      let prevBox: DetectedBox | null = null;
+      let prevCenter: { x: number; y: number } | null = null;
+      let velocityPx = { vx: 0, vy: 0 };
+      let prevLandmarks: LandmarkPoint[] | null = null;
+      let framesSinceDetector = 0;
+      let missedCount = 0;
+      let detBuffer: Float32Array | undefined;
+      let poseBuffer: Float32Array | undefined;
+      const loopStartMs = performance.now();
+      /** 端末ごとの遅さの内訳を調べるための累計時間（ミリ秒）。コマの読み出し待ちと AI 推論待ち。 */
+      let frameReadMs = 0;
+      let inferMs = 0;
+      let modelRunMs = 0;
+
+      /**
+       * 指定時刻へシークし、推論用に縮小したコマを ImageBitmap として取り出す（Worker 経路専用）。
+       * seeked + rVFC で実デコードフレームの正確な PTS を記録し、GOP 境界ズレ・旧フレーム誤取得を防ぐ。
+       * Canvas へ1度描画してから createImageBitmap することで、iOS Safari でも回転・リサイズ・実解像度が一致する。
+       */
+      const captureFrame = async (timeSec: number): Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> => {
+        const actualTimeSec = await seekVideoTo(video, timeSec, signal);
+        captureCtx!.drawImage(video, 0, 0, inferWidth, inferHeight);
+        const bitmap = await createImageBitmap(captureCanvas!);
+        return { actualTimeSec, bitmap };
+      };
+
+      /**
+       * 先読み中の次コマ。Worker が推論している間にメインスレッドで次のコマをシーク・取り出しておき、
+       * 「シーク → 推論 → シーク → 推論」の直列待ちを重ねて短縮する。
+       * iPhone の HEVC 動画はシーク1回ごとにキーフレームからのデコードが要り、推論と同程度の時間がかかるため効果が大きい。
+       */
+      let prefetched: Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> | null = null;
+
+      try {
+        for (let i = 0; i < timestamps.length; i += 1) {
+          if (signal?.aborted) {
+            throw new DOMException('解析がキャンセルされました。', 'AbortError');
+          }
+
+          const t = timestamps[i];
+          let actualTimeSec: number;
+          let capturedBitmap: ImageBitmap | null = null;
+          const readStartMs = performance.now();
+          if (useWorker) {
+            const captured = await (prefetched ?? captureFrame(t));
+            prefetched = null;
+            actualTimeSec = captured.actualTimeSec;
+            capturedBitmap = captured.bitmap;
+          } else {
+            actualTimeSec = await seekVideoTo(video, t, signal);
+          }
+          frameReadMs += performance.now() - readStartMs;
+
+          // サムネイルは <video> がこのコマにある間に作る（次コマの先読みでシーク位置が変わる前）
+          if (i === thumbIndex || (i === 0 && !thumbnailDataUrl)) {
+            thumbnailDataUrl = createThumbnailDataUrl(video, origWidth, origHeight, 320);
+          }
+          if (useWorker && i + 1 < timestamps.length) {
+            prefetched = captureFrame(timestamps[i + 1]);
+            // 推論側の失敗で await されないまま終わっても未処理の reject として報告させない
+            prefetched.catch(() => undefined);
+          }
+
+          // 直前骨格の信頼度が高い間は DEIMv2-N をスキップし、骨格から予測したクロップ枠で直接第2段を回す
+          let trackedBox: DetectedBox | null = null;
+          let skipDetector = false;
+          if (
+            useWorker &&
+            prevBox &&
+            prevLandmarks &&
+            framesSinceDetector < profile.detectorRefreshInterval - 1
+          ) {
+            trackedBox = estimateTrackingBoxFromLandmarks(
+              prevLandmarks,
+              inferWidth,
+              inferHeight,
+              prevBox,
+              velocityPx,
+            );
+            if (trackedBox) {
+              skipDetector = true;
+            }
+          }
+
+          let stepOut: FrameInferenceOutput;
+          let usedWidth = inferWidth;
+          let usedHeight = inferHeight;
+          const inferStartMs = performance.now();
+          if (useWorker && capturedBitmap) {
+            const bitmap = capturedBitmap;
+            usedWidth = bitmap.width || inferWidth;
+            usedHeight = bitmap.height || inferHeight;
+            const sizeMatches = usedWidth === inferWidth && usedHeight === inferHeight;
+            stepOut = await workerClient.inferFrame({
+              detectorUrl,
+              poseUrl,
+              poseKind: spec.kind,
+              bitmap,
+              origWidth: usedWidth,
+              origHeight: usedHeight,
+              prevBox: skipDetector && trackedBox && sizeMatches ? trackedBox : sizeMatches ? prevBox : null,
+              missedCount,
+              targetHintNorm: settings.initialTargetPoint ?? null,
+              skipDetector: skipDetector && sizeMatches,
+              signal,
+            });
+          } else {
+            usedWidth = origWidth;
+            usedHeight = origHeight;
+            const fb = await inferFrameFallback({
+              detector: fallbackSessions!.detector,
+              pose: fallbackSessions!.pose,
+              poseKind: spec.kind,
+              source: video,
+              origWidth,
+              origHeight,
+              detCanvas: detCanvas!,
+              detCtx: detCtx!,
+              cropCtx: cropCtx!,
+              prevBox,
+              missedCount,
+              targetHintNorm: settings.initialTargetPoint ?? null,
+              detBuffer,
+              poseBuffer,
+            });
+            detBuffer = fb.detBuffer;
+            poseBuffer = fb.poseBuffer;
+            stepOut = fb;
+          }
+          inferMs += performance.now() - inferStartMs;
+          modelRunMs += stepOut.modelRunMs ?? 0;
+
+          if (stepOut.detectedThisFrame && stepOut.activeBox) {
+            const nextCenter = {
+              x: (stepOut.activeBox.x1 + stepOut.activeBox.x2) * 0.5,
+              y: (stepOut.activeBox.y1 + stepOut.activeBox.y2) * 0.5,
+            };
+            if (prevCenter) {
+              velocityPx = {
+                vx: nextCenter.x - prevCenter.x,
+                vy: nextCenter.y - prevCenter.y,
+              };
+            }
+            prevCenter = nextCenter;
+            prevBox = stepOut.activeBox;
+            prevLandmarks = stepOut.landmarks;
+            missedCount = 0;
+            framesSinceDetector = stepOut.usedDetector ? 0 : framesSinceDetector + 1;
+          } else if (stepOut.activeBox) {
+            missedCount += 1;
+            prevLandmarks = null;
+            framesSinceDetector = profile.detectorRefreshInterval;
+          } else {
+            prevBox = null;
+            prevCenter = null;
+            velocityPx = { vx: 0, vy: 0 };
+            prevLandmarks = null;
+            missedCount = 0;
+            framesSinceDetector = profile.detectorRefreshInterval;
+          }
+
+          const frameMetric = computeFrameMetrics(
+            stepOut.landmarks,
+            actualTimeSec,
+            settings.cameraView ?? 'front',
+          );
+          if (stepOut.activeBox) {
+            frameMetric.bbox = {
+              x: Math.round((stepOut.activeBox.x1 / usedWidth) * 10000) / 10000,
+              y: Math.round((stepOut.activeBox.y1 / usedHeight) * 10000) / 10000,
+              width:
+                Math.round(((stepOut.activeBox.x2 - stepOut.activeBox.x1) / usedWidth) * 10000) / 10000,
+              height:
+                Math.round(((stepOut.activeBox.y2 - stepOut.activeBox.y1) / usedHeight) * 10000) / 10000,
+            };
+          }
+          frames.push(frameMetric);
+
+          const done = i + 1;
+          const pct = 10 + Math.round((done / timestamps.length) * 85);
+          let etaLabel = '';
+          if (done >= 3 && done < timestamps.length) {
+            const avgMs = (performance.now() - loopStartMs) / done;
+            const remSec = Math.max(1, Math.round(((timestamps.length - done) * avgMs) / 1000));
+            etaLabel = `・残り約${remSec}秒`;
+          }
+          onProgress({
+            phase: 'analyzing',
+            percent: pct,
+            message: `${spec.label} 解析中 (${done} / ${timestamps.length}${etaLabel})`,
+          });
+
+          if (!useWorker) {
+            // フォールバック時のみ UI スレッドへ明示的に制御を返す
+            await new Promise<void>((r) => window.setTimeout(r, 16));
+          }
+        }
+      } finally {
+        // 中止・失敗で使われなかった先読みコマの ImageBitmap を解放する
+        const leftover: Promise<{ actualTimeSec: number; bitmap: ImageBitmap }> | null = prefetched;
+        if (leftover) {
+          leftover.then((f) => f.bitmap.close()).catch(() => undefined);
+        }
+      }
+      const frameCount = Math.max(1, timestamps.length);
+
+      // 稀にシーク着地時刻が前後した場合でも補間・ターン検出が壊れないよう昇順に整える
+      frames.sort((a, b) => a.timeSec - b.timeSec);
+
+      onProgress({
+        phase: 'finalizing',
+        percent: 98,
+        message: 'ターン自動検出を集計中…',
+      });
+
+      const turns = detectTurns(frames);
+      const summary = summarizeRun(frames, turns);
+      const coaching = generateCoachingFeedback(summary);
+
+      return {
+        id: generateId(),
+        createdAt: new Date().toISOString(),
+        fileName,
+        rangeSec: { start: startSec, end: endSec },
+        videoSize: { width: origWidth, height: origHeight },
+        thumbnailDataUrl,
+        frames,
+        turns,
+        summary,
+        coaching,
+        perf: {
+          totalSec: (performance.now() - analysisStartMs) / 1000,
+          modelLoadSec,
+          frameCount: timestamps.length,
+          avgFrameReadMs: frameReadMs / frameCount,
+          avgInferMs: inferMs / frameCount,
+          avgModelRunMs: useWorker ? modelRunMs / frameCount : undefined,
+          hiddenSec: (hiddenMs + (hiddenSinceMs !== null ? performance.now() - hiddenSinceMs : 0)) / 1000,
+        },
+      };
+    } finally {
+      disposeVideo();
+    }
   } finally {
-    disposeVideo();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   }
 }
 

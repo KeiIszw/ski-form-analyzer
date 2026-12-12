@@ -201,4 +201,6 @@ export interface AnalysisPerf {
    * 残りは画像の切り出し・画素の読み出し・転送で、ブラウザのプライバシー保護（Canvas 読み出しへのノイズ付加等）で遅くなり得る。
    */
   avgModelRunMs?: number;
+  /** 解析中に画面ロック・アプリ切り替えでページが隠れていた時間（秒）。iPhone ではこの間の処理が大きく遅くなる。 */
+  hiddenSec?: number;
 }
