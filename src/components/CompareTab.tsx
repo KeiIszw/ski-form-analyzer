@@ -8,6 +8,9 @@
 
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type { AnalyzedRun } from '../types';
+import { drawSkeletonOnCanvas } from '../lib/skeletonDraw';
+import { interpolateLandmarksAtTime } from '../lib/trackingView';
+import { ColumnSplitter, ResizeGrip, usePaneHeight } from './PaneResize';
 import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
@@ -66,6 +69,11 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const [drawColor, setDrawColor] = useState<string>(MARKUP_COLORS[0]);
   const [shapesA, setShapesA] = useState<StrokeShape[]>([]);
   const [shapesB, setShapesB] = useState<StrokeShape[]>([]);
+  /** 動画 A に解析タブと同じ骨格を重ねるか（動画 A が解析した動画の時だけ有効）。 */
+  const [showSkeletonA, setShowSkeletonA] = useState(true);
+  /** PC の2列表示での左列の幅（%）。 */
+  const [leftColumnPct, setLeftColumnPct] = useState(50);
+  const gridRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (isActive) {
@@ -80,6 +88,8 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   }, [targetMode]);
 
   const urlA = localUrlA ?? (hasActivated ? primaryVideoUrl : null);
+  /** 動画 A が解析タブの動画のままで、解析結果がある（骨格を重ねられる）か。 */
+  const isAnalyzedVideoA = !localUrlA && Boolean(primaryVideoUrl) && Boolean(currentRun);
   const urlB = localUrlB;
   const hasActiveTargetB = targetMode === 'pose3d' ? pose3dReady : Boolean(urlB);
   const canTransport = Boolean(urlA || hasActiveTargetB);
@@ -390,9 +400,38 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
         )}
       </div>
 
-      <div className="compare-grid">
+      <div
+        ref={gridRef}
+        className="compare-grid"
+        style={{ '--compare-left': `${leftColumnPct}%` } as React.CSSProperties}
+      >
         <ComparePane
           headerLeft={<span>動画 A</span>}
+          headerExtra={
+            isAnalyzedVideoA ? (
+              <button
+                type="button"
+                className={`btn btn-sm ${showSkeletonA ? 'btn-primary' : ''}`}
+                aria-pressed={showSkeletonA}
+                onClick={() => setShowSkeletonA((v) => !v)}
+              >
+                骨格
+              </button>
+            ) : localUrlA && primaryVideoUrl ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  // 別に選んだ動画をやめ、解析タブの動画（骨格を重ねられる）へ戻す
+                  manualSyncARef.current = false;
+                  setLocalUrlA(null);
+                }}
+              >
+                解析動画に戻す
+              </button>
+            ) : null
+          }
+          skeletonRun={isAnalyzedVideoA && showSkeletonA ? currentRun : null}
           isActive={isActive}
           videoRef={videoARef}
           videoUrl={urlA}
@@ -411,6 +450,8 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
           }}
           onVideoEnded={handleAnyTargetEnded}
         />
+
+        <ColumnSplitter gridRef={gridRef} onChange={setLeftColumnPct} />
 
         <div style={{ display: targetMode === 'video' ? 'block' : 'none' }}>
           <ComparePane
@@ -454,6 +495,11 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
                 onShapesChange={setShapesB}
                 onReadyChange={setPose3dReady}
                 onEnded={handleAnyTargetEnded}
+                aspectRatio={
+                  currentRun && currentRun.videoSize.height > 0
+                    ? currentRun.videoSize.width / currentRun.videoSize.height
+                    : undefined
+                }
               />
             </Suspense>
           </div>
@@ -471,6 +517,10 @@ function clampVideoTime(video: HTMLVideoElement, targetSec: number): number {
 
 interface ComparePaneProps {
   headerLeft: React.ReactNode;
+  /** 見出し右側の「動画選択」の前に置く追加ボタン（骨格表示の切替など）。 */
+  headerExtra?: React.ReactNode;
+  /** 指定時、この解析結果の骨格を動画の再生位置に合わせて重ねて描く。 */
+  skeletonRun?: AnalyzedRun | null;
   isActive: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string | null;
@@ -488,6 +538,8 @@ interface ComparePaneProps {
 /** 1本分の動画＋実アスペクト比一致マークアップ Canvas ペイン。 */
 const ComparePane: React.FC<ComparePaneProps> = ({
   headerLeft,
+  headerExtra,
+  skeletonRun = null,
   isActive,
   videoRef,
   videoUrl,
@@ -502,6 +554,9 @@ const ComparePane: React.FC<ComparePaneProps> = ({
   onVideoEnded,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const skeletonCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const pane = usePaneHeight();
   const [draftShape, setDraftShape] = useState<StrokeShape | null>(null);
   const [angleBuffer, setAngleBuffer] = useState<Array<{ x: number; y: number }>>([]);
   const [timeSec, setTimeSec] = useState(0);
@@ -561,6 +616,60 @@ const ComparePane: React.FC<ComparePaneProps> = ({
 
     drawAngleDraft(ctx, angleBuffer, drawColor, w, h);
   }, [shapes, draftShape, angleBuffer, drawColor, videoAspect, isActive, canvasTick]);
+
+  /** 動画の現在のコマに合わせて骨格を描く（解析タブと同じ線、前後の解析コマから補間）。 */
+  const drawSkeletonAt = (mediaTimeSec: number) => {
+    const canvas = skeletonCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    if (!skeletonRun) return;
+    const pose = interpolateLandmarksAtTime(skeletonRun.frames, mediaTimeSec);
+    if (pose) drawSkeletonOnCanvas(ctx, pose.landmarks, w, h);
+  };
+
+  // 骨格の重ね描き: 再生中は動画のコマごと（requestVideoFrameCallback、無ければ rAF）、停止中は時刻変化ごとに描く
+  useEffect(() => {
+    const v = videoRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        })
+      | null;
+    drawSkeletonAt(v?.currentTime ?? 0);
+    if (!v || !skeletonRun || !isActive) return;
+    let cancelled = false;
+    let rvfcId: number | null = null;
+    let rafId = 0;
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      const onFrame = (_now: number, meta: { mediaTime: number }) => {
+        if (cancelled) return;
+        drawSkeletonAt(meta.mediaTime);
+        rvfcId = v.requestVideoFrameCallback!(onFrame);
+      };
+      rvfcId = v.requestVideoFrameCallback(onFrame);
+    } else {
+      const tick = () => {
+        if (cancelled) return;
+        if (!v.paused) drawSkeletonAt(v.currentTime);
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelled = true;
+      if (rvfcId !== null) v.cancelVideoFrameCallback?.(rvfcId);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [skeletonRun, isActive, videoUrl, timeSec, canvasTick, videoAspect]);
 
   const toNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -643,6 +752,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
       <div className="card-title">
         {headerLeft}
         <div className="row">
+          {headerExtra}
           <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
             動画選択
             <input
@@ -681,12 +791,14 @@ const ComparePane: React.FC<ComparePaneProps> = ({
         <>
           <div className="video-stage">
             <div
+              ref={viewportRef}
               className="video-viewport"
               style={
                 videoAspect
                   ? {
-                      width: `min(100%, calc(62dvh * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
+                      width: `min(100%, calc(${pane.heightCss} * ${(videoAspect.width / videoAspect.height).toFixed(5)}))`,
                       aspectRatio: `${videoAspect.width} / ${videoAspect.height}`,
+                      maxHeight: pane.heightCss,
                     }
                   : undefined
               }
@@ -706,6 +818,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
                   onSeeked={(e) => setTimeSec(e.currentTarget.currentTime)}
                   onEnded={onVideoEnded}
                 />
+                <canvas ref={skeletonCanvasRef} />
                 <canvas
                   ref={canvasRef}
                   className={drawTool !== 'none' ? 'interactive' : ''}
@@ -716,6 +829,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
               </div>
             </div>
           </div>
+          <ResizeGrip targetRef={viewportRef} pane={pane} />
           <div className="row-between" style={{ marginTop: 8 }}>
             <span className="muted">
               現在 {timeSec.toFixed(2)}s / 同期点 {syncOffset.toFixed(2)}s

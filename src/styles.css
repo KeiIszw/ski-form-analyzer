@@ -957,6 +957,51 @@ input[type='range'] {
   gap: 12px;
 }
 
+/* 2列表示時の左右幅の仕切り（スマホの1列表示では隠す） */
+.compare-splitter {
+  display: none;
+  cursor: col-resize;
+  touch-action: none;
+  border-radius: 5px;
+  background: linear-gradient(to right, transparent 4px, var(--border) 4px, var(--border) 6px, transparent 6px);
+}
+
+.compare-splitter:hover,
+.compare-splitter:active {
+  background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 7px, transparent 7px);
+}
+
+/* ウィンドウ直下の大きさ変更つまみ（上下ドラッグ） */
+.pane-resize-grip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  margin: 2px auto 0;
+  width: 72px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.pane-resize-bar {
+  width: 44px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--border);
+}
+
+.pane-resize-grip:hover .pane-resize-bar,
+.pane-resize-grip:active .pane-resize-bar {
+  background: var(--accent);
+}
+
+/* 比較タブの 3D 姿勢: 高さは隣の動画と同じ式でインライン指定するため、3D タブ用の固定高さを外す */
+.pose3d-viewport.compare-pose3d-viewport {
+  height: auto;
+  min-height: 0;
+  margin: 0 auto;
+}
+
 .warning-banner {
   background: rgba(251, 191, 36, 0.12);
   border: 1px solid rgba(251, 191, 36, 0.35);
@@ -1002,8 +1047,14 @@ input[type='range'] {
     grid-template-columns: repeat(5, 1fr);
   }
 
+  /* 左列 | 仕切り | 右列。左列の割合は CompareTab が --compare-left で渡す */
   .compare-grid {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, var(--compare-left, 50%)) 10px minmax(0, 1fr);
+    column-gap: 2px;
+  }
+
+  .compare-splitter {
+    display: block;
   }
 }
 

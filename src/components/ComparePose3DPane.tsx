@@ -9,6 +9,7 @@
  */
 
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { ResizeGrip, usePaneHeight } from './PaneResize';
 import type { AnalyzedRun } from '../types';
 import { drawAngleDraft, drawMarkupShape, type DrawTool, type StrokeShape } from '../lib/markup';
 import { getPoseTrackEndSec, samplePoseAtTime, type PoseTrack } from '../lib/pose3d';
@@ -45,6 +46,11 @@ interface ComparePose3DPaneProps {
   onReadyChange?: (ready: boolean) => void;
   /** 再生が末尾に到達または停止した時の通知。 */
   onEnded: () => void;
+  /**
+   * 表示枠の縦横比（幅 / 高さ）。隣の動画 A と同じ大きさに揃えるため、解析した動画の縦横比を渡す。
+   * 未指定時は 16:9。
+   */
+  aspectRatio?: number;
 }
 
 type LiftState =
@@ -66,10 +72,13 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
       onShapesChange,
       onReadyChange,
       onEnded,
+      aspectRatio = 16 / 9,
     },
     ref,
   ) => {
     const sceneHostRef = useRef<HTMLDivElement | null>(null);
+    const viewportRef = useRef<HTMLDivElement | null>(null);
+    const pane = usePaneHeight();
     const sceneRef = useRef<Pose3DScene | null>(null);
     const markupCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const jobRef = useRef<{ runId: string; controller: AbortController } | null>(null);
@@ -440,7 +449,17 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
           </div>
         )}
 
-        <div className="pose3d-viewport" style={{ display: run ? 'block' : 'none' }}>
+        {/* 動画 A のペインと同じ式（高さ上限 × 縦横比、列幅が上限）で大きさを決め、隣と揃える */}
+        <div
+          ref={viewportRef}
+          className="pose3d-viewport compare-pose3d-viewport"
+          style={{
+            display: run ? 'block' : 'none',
+            width: `min(100%, calc(${pane.heightCss} * ${aspectRatio.toFixed(5)}))`,
+            aspectRatio: `${aspectRatio.toFixed(5)}`,
+            maxHeight: pane.heightCss,
+          }}
+        >
           <div className="pose3d-canvas-host" ref={sceneHostRef} />
           <canvas
             ref={markupCanvasRef}
@@ -454,6 +473,7 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
             <div className="pose3d-hint">ドラッグで視点を回転・ピンチ／ホイールでズーム</div>
           )}
         </div>
+        {run && <ResizeGrip targetRef={viewportRef} pane={pane} />}
 
         {track && (
           <>
