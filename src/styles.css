@@ -829,6 +829,13 @@ select {
   max-height: calc(100dvh - 88px);
 }
 
+/* 3D タブの全画面: 操作バーとスライダーを残して 3D 表示を画面いっぱいに広げる */
+.player-fullscreen-shell:fullscreen .pose3d-viewport,
+.player-fullscreen-shell.is-pseudo-fullscreen .pose3d-viewport {
+  height: calc(100dvh - 150px);
+  max-height: none;
+}
+
 /* スライダー・フォーム */
 .range-row {
   display: grid;

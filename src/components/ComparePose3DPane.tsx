@@ -10,6 +10,7 @@
 
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { ResizeGrip, usePaneHeight } from './PaneResize';
+import { IconCamera, IconFlag, VIEW_PRESET_ICONS } from './icons';
 import type { AnalyzedRun } from '../types';
 import { drawAngleDraft, drawMarkupShape, type DrawTool, type StrokeShape } from '../lib/markup';
 import { getPoseTrackEndSec, samplePoseAtTime, type PoseTrack } from '../lib/pose3d';
@@ -401,19 +402,30 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
           {headerLeft}
           <div className="row">
             {track &&
-              (Object.keys(VIEW_PRESETS) as ViewPreset[]).map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  className="btn btn-chip"
-                  onClick={() => sceneRef.current?.setView(key)}
-                >
-                  {VIEW_PRESETS[key].label}
-                </button>
-              ))}
+              (Object.keys(VIEW_PRESETS) as ViewPreset[]).map((key) => {
+                const Icon = VIEW_PRESET_ICONS[key];
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className="btn btn-icon"
+                    aria-label={VIEW_PRESETS[key].label}
+                    title={VIEW_PRESETS[key].label}
+                    onClick={() => sceneRef.current?.setView(key)}
+                  >
+                    <Icon />
+                  </button>
+                );
+              })}
             {track && (
-              <button type="button" className="btn btn-sm" onClick={handleSaveSnapshot}>
-                画像保存
+              <button
+                type="button"
+                className="btn btn-icon"
+                aria-label="画像保存"
+                title="現在のコマを画像保存（PNG）"
+                onClick={handleSaveSnapshot}
+              >
+                <IconCamera />
               </button>
             )}
           </div>
@@ -469,9 +481,6 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
             onPointerUp={handlePointerUp}
           />
           {track && !pose && <div className="pose3d-overlay muted">このコマは骨格が検出されていません</div>}
-          {track && pose && drawTool === 'none' && (
-            <div className="pose3d-hint">ドラッグで視点を回転・ピンチ／ホイールでズーム</div>
-          )}
         </div>
         {run && <ResizeGrip targetRef={viewportRef} pane={pane} />}
 
@@ -501,21 +510,15 @@ export const ComparePose3DPane = forwardRef<ComparePose3DHandle, ComparePose3DPa
               <div className="row">
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  className="btn btn-icon"
+                  aria-label="ここを同期点にする"
+                  title="ここを同期点にする"
                   onClick={() => {
                     syncOffsetRef.current = timeRef.current;
                     setSyncOffset(timeRef.current);
                   }}
                 >
-                  ここを同期点に
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={shapes.length === 0}
-                  onClick={() => onShapesChange((prev) => prev.slice(0, -1))}
-                >
-                  戻す
+                  <IconFlag />
                 </button>
               </div>
             </div>

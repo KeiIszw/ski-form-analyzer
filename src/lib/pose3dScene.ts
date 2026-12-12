@@ -19,9 +19,9 @@ export type ViewPreset = 'video' | 'side' | 'top';
 
 /** 視点プリセットごとのカメラ方向（注視点から見たカメラの位置の向き）と表示名。 */
 export const VIEW_PRESETS: Record<ViewPreset, { dir: Vec3; label: string }> = {
-  video: { dir: [0, 0.15, 1], label: '動画視点' },
-  side: { dir: [1, 0.15, 0], label: '横' },
-  top: { dir: [0, 1, 0.02], label: '上' },
+  video: { dir: [0, 0.15, 1], label: '動画と同じ視点' },
+  side: { dir: [1, 0.15, 0], label: '横から見る' },
+  top: { dir: [0, 1, 0.02], label: '上から見る' },
 };
 
 /** 注視点からカメラまでの距離（メートル）。全身（約 1.7m）が縦長の枠にも収まる値。 */

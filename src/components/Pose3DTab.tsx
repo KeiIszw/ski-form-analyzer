@@ -26,8 +26,27 @@ import {
 } from '../lib/pose3d';
 import { getCachedPoseTrack, liftRunTo3D } from '../lib/poseLifter';
 import { FIXED_JOINTS, Pose3DScene, VIEW_PRESETS, type ViewPreset } from '../lib/pose3dScene';
-import { saveBlobWithShare } from '../lib/saveMedia';
+import { MARKUP_COLORS, MARKUP_TOOL_OPTIONS, drawMarkupShape, type DrawTool, type StrokeShape } from '../lib/markup';
+import { saveBlobWithShare, saveCanvasPngWithShare } from '../lib/saveMedia';
+import { useFullscreen } from '../lib/useFullscreen';
 import { exportPose3DVideo } from '../lib/videoExporter';
+import {
+  IconCamera,
+  IconDownload,
+  IconExitFullscreen,
+  IconFirst,
+  IconFullscreen,
+  IconNextFrame,
+  IconPause,
+  IconPen,
+  IconPlay,
+  IconPrevFrame,
+  IconUndo,
+  IconUndoAll,
+  VIEW_PRESET_ICONS,
+} from './icons';
+import { MarkupCanvas } from './MarkupCanvas';
+
 
 interface Pose3DTabProps {
   /** タブが表示中か（非表示中は描画ループを止める）。 */
@@ -83,6 +102,14 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<{ percent: number; message: string } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [showMarkupBar, setShowMarkupBar] = useState(false);
+  const [drawTool, setDrawTool] = useState<DrawTool>('none');
+  const [drawColor, setDrawColor] = useState<string>(MARKUP_COLORS[0]);
+  const [shapes, setShapes] = useState<StrokeShape[]>([]);
+  const drawToolRef = useRef(drawTool);
+  drawToolRef.current = drawTool;
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const fullscreen = useFullscreen(shellRef);
 
   const track = lift.status === 'ready' ? lift.track : null;
 
@@ -227,6 +254,11 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
     };
   }, []);
 
+  // マークアップを描いている間は、指の操作で視点が回ったり関節が動いたりしないようにする
+  useEffect(() => {
+    if (!isExporting) sceneRef.current?.setInteractive(drawTool === 'none');
+  }, [drawTool, isExporting]);
+
   // 非表示タブでは描画ループを止める（ただし動画書き出し中は描画を維持する）
   useEffect(() => {
     sceneRef.current?.setActive(isActive || isExporting);
@@ -333,7 +365,7 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
         setExportError(err instanceof Error ? err.message : '3D 動画の書き出しに失敗しました。');
       }
     } finally {
-      scene.setInteractive(true);
+      scene.setInteractive(drawToolRef.current === 'none');
       const restoredIdx = frameIndexAtTime(track, savedTime);
       const restoredPose =
         restoredIdx !== null
@@ -346,6 +378,37 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
         exportAbortRef.current = null;
       }
     }
+  };
+
+  /** 現在の視点の 3D 描画とマークアップ線を合成した PNG 画像を保存する。 */
+  const handleSaveSnapshot = () => {
+    const scene = sceneRef.current;
+    if (!scene || !track) return;
+    const src = scene.renderNow();
+    if (src.width === 0 || src.height === 0) return;
+    const out = document.createElement('canvas');
+    out.width = src.width;
+    out.height = src.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(src, 0, 0);
+    for (const shape of shapes) drawMarkupShape(ctx, shape, out.width, out.height);
+    const baseName = (run?.fileName || 'ski-run').replace(/\.[^/.]+$/, '');
+    void saveCanvasPngWithShare(out, `${baseName}_3d_${viewTime.toFixed(2)}s.png`);
+  };
+
+  const handleToggleMarkupBar = () => {
+    setShowMarkupBar((prev) => {
+      if (prev) setDrawTool('none');
+      return !prev;
+    });
+  };
+
+  const jumpToStart = () => {
+    if (!track || isExporting) return;
+    setIsPlaying(false);
+    setViewTime(track.startSec);
+    syncToAnalyze();
   };
 
   const fmt = (deg: number) => `${deg.toFixed(0)}°`;
@@ -386,11 +449,22 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
           </div>
         )}
 
+        <div
+          ref={shellRef}
+          className={`player-fullscreen-shell pose3d-shell ${fullscreen.isPseudoFullscreen ? 'is-pseudo-fullscreen' : ''}`}
+        >
         <div className="pose3d-viewport" ref={containerRef}>
+          <MarkupCanvas
+            className="pose3d-markup-canvas"
+            drawTool={drawTool}
+            drawColor={drawColor}
+            shapes={shapes}
+            onShapesChange={setShapes}
+          />
           {track && !pose && !isExporting && (
             <div className="pose3d-overlay muted">このコマは骨格が検出されていません</div>
           )}
-          {track && pose && !isExporting && (
+          {track && pose && !isExporting && drawTool === 'none' && (
             <div className="pose3d-hint">
               {selectedJoint !== null ? `選択中: ${H36M_JOINT_LABELS[selectedJoint]}` : '関節をドラッグして動かせます'}
               {selectedJoint !== null && FIXED_JOINTS.has(selectedJoint) && '（この関節は固定）'}
@@ -406,13 +480,21 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
                   type="button"
                   className="btn btn-icon"
                   disabled={isExporting}
-                  aria-label="前のコマ"
-                  title="前のコマ"
+                  aria-label="最初に戻る"
+                  title="最初に戻る"
+                  onClick={jumpToStart}
+                >
+                  <IconFirst />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  disabled={isExporting}
+                  aria-label="1コマ戻る"
+                  title="1コマ戻る"
                   onClick={() => stepFrame(-1)}
                 >
-                  <svg viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M6 5h2v14H6zM20 5v14L9 12z" />
-                  </svg>
+                  <IconPrevFrame />
                 </button>
                 <button
                   type="button"
@@ -426,50 +508,69 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
                     setIsPlaying(!isPlaying);
                   }}
                 >
-                  {isPlaying ? (
-                    <svg viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M6 5h4v14H6zM14 5h4v14h-4z" />
-                    </svg>
-                  ) : (
-                    <svg viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M7 5v14l12-7z" />
-                    </svg>
-                  )}
+                  {isPlaying ? <IconPause /> : <IconPlay />}
                 </button>
                 <button
                   type="button"
                   className="btn btn-icon"
                   disabled={isExporting}
-                  aria-label="次のコマ"
-                  title="次のコマ"
+                  aria-label="1コマ進む"
+                  title="1コマ進む"
                   onClick={() => stepFrame(1)}
                 >
-                  <svg viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M16 5h2v14h-2zM4 5v14l11-7z" />
-                  </svg>
+                  <IconNextFrame />
                 </button>
               </div>
 
               <div className="row">
-                {(Object.keys(VIEW_PRESETS) as ViewPreset[]).map((key) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className="btn btn-chip"
-                    disabled={isExporting}
-                    onClick={() => setView(key)}
-                  >
-                    {VIEW_PRESETS[key].label}
-                  </button>
-                ))}
-                <button type="button" className="btn btn-chip" disabled={!isEdited || isExporting} onClick={resetFrame}>
-                  このコマを元に戻す
+                {(Object.keys(VIEW_PRESETS) as ViewPreset[]).map((key) => {
+                  const Icon = VIEW_PRESET_ICONS[key];
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className="btn btn-icon"
+                      disabled={isExporting}
+                      aria-label={VIEW_PRESETS[key].label}
+                      title={VIEW_PRESETS[key].label}
+                      onClick={() => setView(key)}
+                    >
+                      <Icon />
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  disabled={!isEdited || isExporting}
+                  aria-label="このコマの関節編集を元に戻す"
+                  title="このコマの関節編集を元に戻す"
+                  onClick={resetFrame}
+                >
+                  <IconUndo />
                 </button>
                 {editsRef.current.size > 1 && (
-                  <button type="button" className="btn btn-chip" disabled={isExporting} onClick={resetAll}>
-                    すべて元に戻す
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={isExporting}
+                    aria-label="すべてのコマの関節編集を元に戻す"
+                    title="すべてのコマの関節編集を元に戻す"
+                    onClick={resetAll}
+                  >
+                    <IconUndoAll />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className={`btn btn-icon ${showMarkupBar ? 'btn-primary' : ''}`}
+                  aria-expanded={showMarkupBar}
+                  aria-label="マークアップ"
+                  title="マークアップ"
+                  onClick={handleToggleMarkupBar}
+                >
+                  <IconPen />
+                </button>
               </div>
 
               <div className="playback-speed-group" aria-label="再生速度と出力">
@@ -486,31 +587,72 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
                 ))}
                 <button
                   type="button"
-                  className="btn btn-chip"
+                  className="btn btn-icon"
+                  disabled={isExporting}
+                  onClick={handleSaveSnapshot}
+                  aria-label="現在のコマを画像保存"
+                  title="現在のコマを画像保存（PNG）"
+                >
+                  <IconCamera />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-icon"
                   disabled={isExporting}
                   onClick={() => void handleExportVideo()}
                   aria-label="3D動画を保存"
                   title="現在の視点・再生速度で 3D 再生動画を保存"
                 >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="14"
-                    height="14"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 4v11" />
-                    <path d="M7.5 11.5L12 16l4.5-4.5" />
-                    <path d="M5 20h14" />
-                  </svg>
-                  <span>動画保存</span>
+                  <IconDownload />
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-icon ${fullscreen.isAnyFullscreen ? 'btn-primary' : ''}`}
+                  onClick={() => void fullscreen.toggle()}
+                  aria-label={fullscreen.isAnyFullscreen ? '全画面を終了' : '全画面表示'}
+                  title={fullscreen.isAnyFullscreen ? '全画面を終了' : '全画面表示'}
+                >
+                  {fullscreen.isAnyFullscreen ? <IconExitFullscreen /> : <IconFullscreen />}
                 </button>
               </div>
             </div>
+
+            {showMarkupBar && (
+              <div className="markup-bar" role="toolbar" aria-label="3Dタブのマークアップバー">
+                <span className="muted">描画:</span>
+                {MARKUP_TOOL_OPTIONS.map(([tool, label]) => (
+                  <button
+                    key={tool}
+                    type="button"
+                    className={`btn btn-chip ${drawTool === tool ? 'active' : ''}`}
+                    onClick={() => setDrawTool(tool)}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {MARKUP_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`markup-color-dot ${drawColor === c ? 'active' : ''}`}
+                    aria-label={`描画色 ${c}`}
+                    onClick={() => setDrawColor(c)}
+                    style={{ background: c }}
+                  />
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={shapes.length === 0}
+                  onClick={() => setShapes((prev) => prev.slice(0, -1))}
+                >
+                  戻す
+                </button>
+                <button type="button" className="btn btn-sm" disabled={shapes.length === 0} onClick={() => setShapes([])}>
+                  全消去
+                </button>
+              </div>
+            )}
 
             <input
               type="range"
@@ -527,6 +669,12 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
               }}
               aria-label="表示するコマ"
             />
+          </>
+        )}
+        </div>
+
+        {track && (
+          <>
 
             {isExporting && exportProgress && (
               <div style={{ marginTop: 10 }}>
@@ -590,7 +738,7 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
             </div>
           </div>
           <p className="muted" style={{ marginTop: 10, marginBottom: 0 }}>
-            3D は1台のカメラ映像から AI（MotionAGFormer）で奥行きを推定した参考値です。特に奥行き方向は誤差を含みます。
+            3D は1台のカメラ映像から AI（MotionAGFormer）で奥行きを推定した参考値です。特に奥行き方向は誤差を含みます（正面・追い撮りでは、脛の前傾を映像での脛の縮み方から補正しています）。
           </p>
         </div>
       )}

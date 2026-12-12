@@ -12,6 +12,21 @@ import { drawSkeletonOnCanvas } from '../lib/skeletonDraw';
 import { interpolateLandmarksAtTime } from '../lib/trackingView';
 import { ColumnSplitter, ResizeGrip, usePaneHeight } from './PaneResize';
 import {
+  IconCamera,
+  IconCube,
+  IconFilm,
+  IconFirst,
+  IconFlag,
+  IconFolder,
+  IconNextFrame,
+  IconPause,
+  IconPen,
+  IconPlay,
+  IconPrevFrame,
+  IconReturn,
+  IconSkeleton,
+} from './icons';
+import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
   drawAngleDraft,
@@ -51,7 +66,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   // このタブを一度でも開くまでは解析タブの動画 URL を裏で同時デコードしない（動画切替時の競合防止）
   const [hasActivated, setHasActivated] = useState(isActive);
 
-  const [targetMode, setTargetMode] = useState<CompareTargetMode>('video');
+  const [targetMode, setTargetMode] = useState<CompareTargetMode>('pose3d');
   /** 一度でも 3D モードを開いたらマウントを維持し、視点や同期点が消えないようにする。 */
   const [pose3dMounted, setPose3dMounted] = useState(false);
   const [pose3dReady, setPose3dReady] = useState(false);
@@ -250,19 +265,23 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     <div className="row" role="group" aria-label="比較対象の種類">
       <button
         type="button"
-        className={`btn btn-chip ${targetMode === 'video' ? 'active' : ''}`}
-        aria-pressed={targetMode === 'video'}
-        onClick={() => handleSwitchTargetMode('video')}
+        className={`btn btn-icon ${targetMode === 'pose3d' ? 'btn-primary' : ''}`}
+        aria-pressed={targetMode === 'pose3d'}
+        aria-label="3D 姿勢と比較"
+        title="3D 姿勢と比較"
+        onClick={() => handleSwitchTargetMode('pose3d')}
       >
-        比較動画
+        <IconCube />
       </button>
       <button
         type="button"
-        className={`btn btn-chip ${targetMode === 'pose3d' ? 'active' : ''}`}
-        aria-pressed={targetMode === 'pose3d'}
-        onClick={() => handleSwitchTargetMode('pose3d')}
+        className={`btn btn-icon ${targetMode === 'video' ? 'btn-primary' : ''}`}
+        aria-pressed={targetMode === 'video'}
+        aria-label="別の動画と比較"
+        title="別の動画と比較"
+        onClick={() => handleSwitchTargetMode('video')}
       >
-        3D 姿勢
+        <IconFilm />
       </button>
     </div>
   );
@@ -271,7 +290,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     <>
       <div className="card">
         <div className="card-title">
-          <span>並列同期比較</span>
+          <span>比較</span>
         </div>
 
         <div className="playback-bar" style={{ marginTop: 0 }}>
@@ -284,11 +303,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               aria-label="最初（同期点）に戻る"
               title="最初（同期点）に戻る"
             >
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <rect x="4.5" y="5" width="2.4" height="14" rx="1" />
-                <path d="M13.5 5.8L7.2 12l6.3 6.2V5.8z" />
-                <path d="M19.8 5.8L13.5 12l6.3 6.2V5.8z" />
-              </svg>
+              <IconFirst />
             </button>
             <button
               type="button"
@@ -298,10 +313,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               aria-label="1コマ戻る"
               title="1コマ戻る"
             >
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <rect x="5" y="5" width="2.5" height="14" rx="1" />
-                <path d="M18.5 5.6L9.5 12l9 6.4V5.6z" />
-              </svg>
+              <IconPrevFrame />
             </button>
             <button
               type="button"
@@ -311,16 +323,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               aria-label={isPlaying ? '同時一時停止' : '同時再生'}
               title={isPlaying ? '同時一時停止' : '同時再生'}
             >
-              {isPlaying ? (
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <rect x="6" y="5" width="4" height="14" rx="1" />
-                  <rect x="14" y="5" width="4" height="14" rx="1" />
-                </svg>
-              ) : (
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M7 5.2v13.6L18.5 12 7 5.2z" />
-                </svg>
-              )}
+              {isPlaying ? <IconPause /> : <IconPlay />}
             </button>
             <button
               type="button"
@@ -330,21 +333,20 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               aria-label="1コマ進む"
               title="1コマ進む"
             >
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M5.5 5.6v12.8l9-6.4-9-6.4z" />
-                <rect x="16.5" y="5" width="2.5" height="14" rx="1" />
-              </svg>
+              <IconNextFrame />
             </button>
           </div>
 
           <div className="row">
             <button
               type="button"
-              className={`btn btn-chip ${showMarkupBar ? 'active' : ''}`}
+              className={`btn btn-icon ${showMarkupBar ? 'btn-primary' : ''}`}
               aria-expanded={showMarkupBar}
+              aria-label="マークアップ"
+              title="マークアップ"
               onClick={handleToggleMarkupBar}
             >
-              マークアップ
+              <IconPen />
             </button>
           </div>
 
@@ -406,28 +408,32 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
         style={{ '--compare-left': `${leftColumnPct}%` } as React.CSSProperties}
       >
         <ComparePane
-          headerLeft={<span>動画 A</span>}
+          headerLeft={<span />}
           headerExtra={
             isAnalyzedVideoA ? (
               <button
                 type="button"
-                className={`btn btn-sm ${showSkeletonA ? 'btn-primary' : ''}`}
+                className={`btn btn-icon ${showSkeletonA ? 'btn-primary' : ''}`}
                 aria-pressed={showSkeletonA}
+                aria-label="骨格を重ねて表示"
+                title="骨格を重ねて表示"
                 onClick={() => setShowSkeletonA((v) => !v)}
               >
-                骨格
+                <IconSkeleton />
               </button>
             ) : localUrlA && primaryVideoUrl ? (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-icon"
+                aria-label="解析タブの動画に戻す"
+                title="解析タブの動画に戻す"
                 onClick={() => {
                   // 別に選んだ動画をやめ、解析タブの動画（骨格を重ねられる）へ戻す
                   manualSyncARef.current = false;
                   setLocalUrlA(null);
                 }}
               >
-                解析動画に戻す
+                <IconReturn />
               </button>
             ) : null
           }
@@ -753,8 +759,8 @@ const ComparePane: React.FC<ComparePaneProps> = ({
         {headerLeft}
         <div className="row">
           {headerExtra}
-          <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
-            動画選択
+          <label className="btn btn-icon" style={{ cursor: 'pointer' }} aria-label="動画を選ぶ" title="動画を選ぶ">
+            <IconFolder />
             <input
               type="file"
               accept="video/*"
@@ -767,8 +773,14 @@ const ComparePane: React.FC<ComparePaneProps> = ({
             />
           </label>
           {videoUrl && (
-            <button type="button" className="btn btn-sm" onClick={handleSaveSnapshot}>
-              画像保存
+            <button
+              type="button"
+              className="btn btn-icon"
+              aria-label="画像保存"
+              title="現在のコマを画像保存（PNG）"
+              onClick={handleSaveSnapshot}
+            >
+              <IconCamera />
             </button>
           )}
         </div>
@@ -835,16 +847,14 @@ const ComparePane: React.FC<ComparePaneProps> = ({
               現在 {timeSec.toFixed(2)}s / 同期点 {syncOffset.toFixed(2)}s
             </span>
             <div className="row">
-              <button type="button" className="btn btn-sm" onClick={onSetSyncHere}>
-                ここを同期点に
-              </button>
               <button
                 type="button"
-                className="btn btn-sm"
-                disabled={shapes.length === 0}
-                onClick={() => onShapesChange((prev) => prev.slice(0, -1))}
+                className="btn btn-icon"
+                aria-label="ここを同期点にする"
+                title="ここを同期点にする"
+                onClick={onSetSyncHere}
               >
-                戻す
+                <IconFlag />
               </button>
             </div>
           </div>

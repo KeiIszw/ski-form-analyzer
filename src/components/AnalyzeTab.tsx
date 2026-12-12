@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import { getDevicePerformanceProfile } from '../lib/device';
 import { holdScreenWakeLock } from '../lib/wakeLock';
+import { IconPen } from './icons';
 import {
   MARKUP_COLORS,
   MARKUP_TOOL_OPTIONS,
@@ -1341,11 +1342,13 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                   )}
                   <button
                     type="button"
-                    className={`btn btn-chip ${showMarkupBar ? 'active' : ''}`}
+                    className={`btn btn-icon ${showMarkupBar ? 'btn-primary' : ''}`}
                     aria-expanded={showMarkupBar}
+                    aria-label="マークアップ"
+                    title="マークアップ"
                     onClick={handleToggleMarkupBar}
                   >
-                    マークアップ
+                    <IconPen />
                   </button>
                   <label className="row muted" style={{ cursor: 'pointer' }}>
                     <input
