@@ -324,6 +324,29 @@ describe('correctShinDepth', () => {
     expect(shinLean(correctShinDepth(raw, input, valid, 30)).leanDeg).toBeLessThan(1);
   });
 
+  it('2D の脛の長さがコマごとにぶれても、補正後の脛の傾きは前後にぶらつかない', () => {
+    const n = 60;
+    const base = (0.45 * 0.985 * Math.cos((30 * Math.PI) / 180)) / 1.06;
+    const { raw, input, valid } = legScene(n, base, false);
+    // 足首の 2D 位置だけを、検出のぶれを模して ±4% ずつ交互にずらす
+    for (let i = 0; i < n; i += 1) {
+      for (const [knee, ankle] of [
+        [2, 3],
+        [5, 6],
+      ]) {
+        const ko = (i * 17 + knee) * 3 + 1;
+        const ao = (i * 17 + ankle) * 3 + 1;
+        input[ao] = input[ko] + base * (i % 2 === 0 ? 1.04 : 0.96);
+      }
+    }
+    const out = correctShinDepth(raw, input, valid, n);
+    const leans: number[] = [];
+    for (let i = 0; i < n; i += 1) leans.push(shinLean(out.subarray(i * 51, i * 51 + 51)).leanDeg);
+    // 端（平均の窓が片側だけになるコマ）を除き、隣のコマとの差が 1° 未満
+    for (let i = 8; i < n - 8; i += 1) expect(Math.abs(leans[i] - leans[i - 1])).toBeLessThan(1);
+    expect(leans[n / 2]).toBeGreaterThan(20);
+  });
+
   it('真横撮りでは補正しない', () => {
     const { raw, input, valid } = legScene(30, 0.2, true);
     const out = correctShinDepth(raw, input, valid, 30);

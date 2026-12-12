@@ -403,6 +403,30 @@ const SHIN_MIN_LEAN_DEG = 15;
 const SHIN_SMOOTH_HALF = 2;
 /** 脛の補正（追い撮り）: 体幅の移動最大値をとる片側コマ数（25fps で ±1 秒）。ターン中のヨーで体幅が縮むのを避ける。 */
 const BODY_WIDTH_MAX_HALF = 25;
+/**
+ * 脛の補正: 補正量（脛の画像面成分の比）と体の向きを時間方向に平均する片側コマ数（25fps で ±0.24 秒）。
+ * コマごとに独立に計算すると 2D 検出のぶれがそのまま脛の角度に出て、再生時に脛が前後にぶらつくため
+ * （合成検証でコマ間の変化が 1.3°→2.7〜4.3°/コマ に増えていた。平均後は 1.1〜1.2°/コマ で正解の 1.25° と同程度）。
+ */
+const SHIN_TEMPORAL_HALF = 6;
+
+/** 有効コマだけで ±half コマの平均をとる（無効コマは元の値のまま）。 */
+function movingMean(values: Float64Array, valid: Uint8Array, half: number): Float64Array {
+  const out = Float64Array.from(values);
+  for (let i = 0; i < values.length; i += 1) {
+    if (!valid[i]) continue;
+    let sum = 0;
+    let n = 0;
+    for (let m = Math.max(0, i - half); m <= Math.min(values.length - 1, i + half); m += 1) {
+      if (valid[m]) {
+        sum += values[m];
+        n += 1;
+      }
+    }
+    out[i] = sum / n;
+  }
+  return out;
+}
 
 function dist2D(a: Float32Array, frame: number, j: number, k: number): number {
   const oa = (frame * 17 + j) * 3;
@@ -457,6 +481,16 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
     widthMax[i] = mx;
   }
 
+  // 体の向き: -1 でカメラへ正対（正面撮り）、+1 で背中を向ける（追い撮り）。
+  // 前方（水平）= 右腰→左腰 × 上向き (0,-1,0) = (lr.z, 0, -lr.x) の z 成分を、時間方向に平均して使う
+  const facingRaw = new Float64Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const lr = sub(readJoint(raw, i, H36M.L_HIP), readJoint(raw, i, H36M.R_HIP));
+    const fn = Math.hypot(lr[2], lr[0]);
+    facingRaw[i] = fn > 1e-9 ? -lr[0] / fn : 0;
+  }
+  const facing = movingMean(facingRaw, valid, SHIN_TEMPORAL_HALF);
+
   const legs = [
     [H36M.R_HIP, H36M.R_KNEE, H36M.R_ANKLE],
     [H36M.L_HIP, H36M.L_KNEE, H36M.L_ANKLE],
@@ -474,46 +508,44 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
     // 追い撮り用の較正: 脛 ÷ 体幅 の上位 5% を「脛がもっとも立ったコマ」とみなす
     const ratios: number[] = [];
     for (let i = 0; i < length; i += 1) if (valid[i] && widthMax[i] > 0) ratios.push(shin[i] / widthMax[i]);
-    ratios.sort((a, b) => a - b);
+    ratios.sort((x, y) => x - y);
     const p95 = ratios.length ? ratios[Math.floor(0.95 * (ratios.length - 1))] : 0;
     const shinPerWidth = p95 / Math.cos((SHIN_MIN_LEAN_DEG * Math.PI) / 180);
 
+    // 1. コマごとの「脛の画像面成分の比」r（1 で脛が画像面内＝前後に傾いていない）
+    const inPlane = new Float64Array(length).fill(1);
     for (let i = 0; i < length; i += 1) {
       if (!valid[i]) continue;
-      const hp = readJoint(raw, i, hip);
-      const kn = readJoint(raw, i, knee);
-      const an = readJoint(raw, i, ankle);
-      // 被写体の前方（水平）= 右腰→左腰 × 上向き (0,-1,0) = (lr.z, 0, -lr.x)
-      const lr = sub(readJoint(raw, i, H36M.L_HIP), readJoint(raw, i, H36M.R_HIP));
-      const fx = lr[2];
-      const fz = -lr[0];
-      const fn = Math.hypot(fx, fz);
-      if (fn < 1e-9) continue;
-      const facing = fz / fn; // -1: カメラへ正対（正面撮り）、+1: 背中を向ける（追い撮り）
-      const weight = Math.min(1, Math.max(0, (Math.abs(facing) - 0.5) / 0.3));
-      if (weight <= 0) continue;
-
-      const v = sub(an, kn);
-      const len = norm(v);
-      if (len < 1e-9) continue;
-      let inPlaneRatio: number;
-      if (facing < 0) {
-        const t = sub(kn, hp);
+      let ratio = 1;
+      if (facing[i] < 0) {
+        const t = sub(readJoint(raw, i, knee), readJoint(raw, i, hip));
         const tLen = norm(t);
-        if (tLen < 1e-9 || thigh[i] < 1e-9) continue;
-        const thighInPlane = Math.sqrt(Math.max(0, 1 - (t[2] / tLen) ** 2));
-        inPlaneRatio = ((shin[i] / thigh[i]) * thighInPlane) / SHIN_TO_THIGH_RATIO;
-      } else {
-        if (shinPerWidth <= 0 || widthMax[i] <= 0) continue;
-        inPlaneRatio = shin[i] / (shinPerWidth * widthMax[i]);
+        if (tLen > 1e-9 && thigh[i] > 1e-9) {
+          const thighInPlane = Math.sqrt(Math.max(0, 1 - (t[2] / tLen) ** 2));
+          ratio = ((shin[i] / thigh[i]) * thighInPlane) / SHIN_TO_THIGH_RATIO;
+        }
+      } else if (shinPerWidth > 0 && widthMax[i] > 0) {
+        ratio = shin[i] / (shinPerWidth * widthMax[i]);
       }
-      const r = Math.min(1, inPlaneRatio * SHIN_RATIO_MARGIN);
-      const depth = Math.sqrt(1 - r * r);
+      inPlane[i] = Math.min(1, ratio * SHIN_RATIO_MARGIN);
+    }
+    // 2. 時間方向に平均してぶれを抑える
+    const r = movingMean(inPlane, valid, SHIN_TEMPORAL_HALF);
+
+    // 3. 脛の向きを置き換える（長さは保つ）
+    for (let i = 0; i < length; i += 1) {
+      if (!valid[i]) continue;
+      const weight = Math.min(1, Math.max(0, (Math.abs(facing[i]) - 0.5) / 0.3));
+      if (weight <= 0) continue;
+      const kn = readJoint(raw, i, knee);
+      const v = sub(readJoint(raw, i, ankle), kn);
+      const len = norm(v);
       const xyLen = Math.hypot(v[0], v[1]);
-      if (xyLen < 1e-9) continue;
+      if (len < 1e-9 || xyLen < 1e-9) continue;
+      const depth = Math.sqrt(Math.max(0, 1 - r[i] * r[i]));
       // 膝が足首より前方 → 正面撮りでは足首が奥（+z）、追い撮りでは手前（-z）
-      const sign = facing < 0 ? 1 : -1;
-      const corrected: Vec3 = [(v[0] / xyLen) * len * r, (v[1] / xyLen) * len * r, sign * len * depth];
+      const sign = facing[i] < 0 ? 1 : -1;
+      const corrected: Vec3 = [(v[0] / xyLen) * len * r[i], (v[1] / xyLen) * len * r[i], sign * len * depth];
       const o = (i * 17 + ankle) * 3;
       for (let c = 0; c < 3; c += 1) out[o + c] = kn[c] + (1 - weight) * v[c] + weight * corrected[c];
     }
