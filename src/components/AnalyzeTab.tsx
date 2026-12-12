@@ -1684,7 +1684,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                     </div>
                     {deviceProfile.isMobile && (
                       <div className="muted" style={{ marginTop: 6 }}>
-                        解析中は画面を開いたままにしてください。画面ロックやほかのアプリへの切り替えで、解析が何倍も遅くなります。
+                        解析中は画面を開いたままにしてください。画面ロックやほかのアプリへの切り替えで、解析が遅くなります。いつもより極端に遅い時は、ブラウザを一度終了して開き直してください。
                       </div>
                     )}
                   </div>
