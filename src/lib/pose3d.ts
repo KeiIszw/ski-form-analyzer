@@ -414,6 +414,14 @@ const BODY_WIDTH_MAX_HALF = 25;
  * （合成検証でコマ間の変化が 1.3°→2.7〜4.3°/コマ に増えていた。平均後は 1.1〜1.2°/コマ で正解の 1.25° と同程度）。
  */
 const SHIN_TEMPORAL_HALF = 6;
+/**
+ * 脛の補正: 両脚の脛の前後の傾き（奥行き成分）を、両脚の平均へ寄せる割合（0: 脚ごと、1: 両脚で共通）。
+ * 内傾したターンでは内脚が股関節で深く曲がって 2D で縮んで映るため、脚ごとに計算すると内脚の脛だけ大きく傾き、
+ * 左右の脛が大きくずれて見えていた（スキーブーツを履いた両脚の脛の前後の傾きは揃いやすい）。
+ * 横方向の開き（ハの字など）は 2D のまま残るので、揃っていない滑りが揃って見えることはない。
+ * 合成検証（脛は平行で腿だけ左右非対称）で、左右の脛前傾差が 脚ごと 5.8° → 0.8 で 1.5°（正解 3.9°、モデルのみ 14.9°）。
+ */
+const SHIN_SHARE_BETWEEN_LEGS = 0.8;
 
 /** 有効コマだけで ±half コマの平均をとる（無効コマは元の値のまま）。 */
 function movingMean(values: Float64Array, valid: Uint8Array, half: number): Float64Array {
@@ -465,6 +473,7 @@ function movingMedian(values: Float32Array, valid: Uint8Array, half: number): Fl
  * 前後の向き（符号）は「膝が足首より体の前方」とする。スキーブーツを履いていれば脛は必ず前傾するため。
  * 大きさは 2D の縮みだけから決めるので、脛が立った滑りは立ったまま表示される（上手な姿勢に寄せる補正ではない）。
  * 補正量と向きは時間方向に平均し、2D 検出のぶれで脛が前後にぶらつかないようにする。
+ * 脛の前後の傾きは両脚の平均へ寄せ（SHIN_SHARE_BETWEEN_LEGS）、内脚の脛だけが大きく傾くのを防ぐ。
  *
  * @param raw モデル出力 [length, 17, 3]（カメラ座標、y 下・z 奥）。変更しない。
  * @param input モデルへの 2D 入力 [length, 17, 3]（正規化座標 x, y と信頼度）。
@@ -502,6 +511,8 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
     [H36M.R_HIP, H36M.R_KNEE, H36M.R_ANKLE],
     [H36M.L_HIP, H36M.L_KNEE, H36M.L_ANKLE],
   ] as const;
+  /** 脚ごとの「脛の画像面成分の比」（時間平均後）。 */
+  const legRatios: Float64Array[] = [];
   for (const [hip, knee, ankle] of legs) {
     const shin2D = new Float32Array(length);
     const thigh2D = new Float32Array(length);
@@ -537,9 +548,12 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
       inPlane[i] = Math.min(1, ratio * (facing[i] < 0 ? SHIN_RATIO_MARGIN_FRONT : SHIN_RATIO_MARGIN_REAR));
     }
     // 2. 時間方向に平均してぶれを抑える
-    const r = movingMean(inPlane, valid, SHIN_TEMPORAL_HALF);
+    legRatios.push(movingMean(inPlane, valid, SHIN_TEMPORAL_HALF));
+  }
 
-    // 3. 脛の向きを置き換える（長さは保つ）
+  // 3. 脛の奥行き成分を両脚の平均へ寄せる
+  const depths = legRatios.map((r) => r.map((x) => Math.sqrt(Math.max(0, 1 - x * x))));
+  legs.forEach(([, knee, ankle], legIdx) => {
     for (let i = 0; i < length; i += 1) {
       if (!valid[i]) continue;
       const weight = Math.min(1, Math.max(0, (Math.abs(facing[i]) - 0.5) / 0.3));
@@ -549,14 +563,16 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
       const len = norm(v);
       const xyLen = Math.hypot(v[0], v[1]);
       if (len < 1e-9 || xyLen < 1e-9) continue;
-      const depth = Math.sqrt(Math.max(0, 1 - r[i] * r[i]));
+      const mean = (depths[0][i] + depths[1][i]) / 2;
+      const depth = (1 - SHIN_SHARE_BETWEEN_LEGS) * depths[legIdx][i] + SHIN_SHARE_BETWEEN_LEGS * mean;
+      const inPlaneLen = Math.sqrt(Math.max(0, 1 - depth * depth));
       // 膝が足首より前方 → 正面撮りでは足首が奥（+z）、追い撮りでは手前（-z）
       const sign = facing[i] < 0 ? 1 : -1;
-      const corrected: Vec3 = [(v[0] / xyLen) * len * r[i], (v[1] / xyLen) * len * r[i], sign * len * depth];
+      const corrected: Vec3 = [(v[0] / xyLen) * len * inPlaneLen, (v[1] / xyLen) * len * inPlaneLen, sign * len * depth];
       const o = (i * 17 + ankle) * 3;
       for (let c = 0; c < 3; c += 1) out[o + c] = kn[c] + (1 - weight) * v[c] + weight * corrected[c];
     }
-  }
+  });
   return out;
 }
 

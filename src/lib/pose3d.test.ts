@@ -347,6 +347,26 @@ describe('correctShinDepth', () => {
     expect(leans[n / 2]).toBeGreaterThan(20);
   });
 
+  it('片脚だけ 2D で縮んで映っても、左右の脛の前後の傾きは大きくずれない', () => {
+    const n = 30;
+    const { raw, input, valid } = legScene(n, 0.3, false);
+    // 左脚（4,5,6）だけ脛を短く映す（内傾ターンで内脚が縮んで見える状況）
+    for (let i = 0; i < n; i += 1) {
+      input[(i * 17 + 6) * 3 + 1] = input[(i * 17 + 5) * 3 + 1] + 0.2;
+    }
+    const out = correctShinDepth(raw, input, valid, n);
+    const leanOf = (knee: number, ankle: number) => {
+      const k = (15 * 17 + knee) * 3;
+      const a = (15 * 17 + ankle) * 3;
+      return (Math.atan2(Math.abs(out[a + 2] - out[k + 2]), out[a + 1] - out[k + 1]) * 180) / Math.PI;
+    };
+    const right = leanOf(2, 3);
+    const left = leanOf(5, 6);
+    expect(left).toBeGreaterThan(right);
+    // 脚ごとに計算すると 30° 以上ずれる条件だが、両脚の平均へ寄せるので 10° 未満に収まる
+    expect(left - right).toBeLessThan(10);
+  });
+
   it('真横撮りでは補正しない', () => {
     const { raw, input, valid } = legScene(30, 0.2, true);
     const out = correctShinDepth(raw, input, valid, 30);
