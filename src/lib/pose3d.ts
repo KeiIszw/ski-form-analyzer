@@ -393,10 +393,13 @@ function readJoint(arr: Float32Array, frame: number, joint: number): Vec3 {
 /** 脛の補正（正面撮り）で使う、標準的な「脛 ÷ 腿」の長さ比（H36M の関節間距離の比）。 */
 const SHIN_TO_THIGH_RATIO = 0.985;
 /**
- * 脛の補正: 2D の長さ比に掛ける控えめ係数。1 より大きいほど脛を立て気味（前傾を小さめ）に推定する。
- * 検出のぶれや体型差で前傾を過大に見積もり、後傾・棒立ちの滑りが上手そうに見えるのを防ぐため（合成検証で 1.06 を採用）。
+ * 脛の補正: 2D の長さ比に掛ける控えめ係数（正面撮り / 追い撮り）。1 より大きいほど脛を立て気味（前傾を小さめ）に推定する。
+ * 検出のぶれや体型差で前傾を過大に見積もると、腿（モデルの値）の前傾と合わせて膝が曲がりすぎて見え、
+ * 後傾・棒立ちの滑りも上手そうに見えてしまうため。合成スキー動作（上手・中間・後傾・棒立ち・内傾で左右非対称、
+ * 検出ノイズ 1.5%）で膝角の誤差が最小になる値を採用した（1.06 だと中間の姿勢で膝が約 12° 曲がりすぎていた）。
  */
-const SHIN_RATIO_MARGIN = 1.06;
+const SHIN_RATIO_MARGIN_FRONT = 1.14;
+const SHIN_RATIO_MARGIN_REAR = 1.1;
 /** 脛の補正（追い撮り）: 体幅との比の較正で、脛がもっとも立ったコマでも残る前傾（度）。スキーブーツの前傾角の目安。 */
 const SHIN_MIN_LEAN_DEG = 15;
 /** 脛の補正: 2D の長さを時間方向に中央値で均す片側コマ数（25fps で ±0.08 秒）。 */
@@ -454,10 +457,12 @@ function movingMedian(values: Float32Array, valid: Uint8Array, half: number): Fl
  * （合成スキー動作で、上手な姿勢の脛が約 25° 立って出た）。一方、脛が奥行き方向へ傾くほど 2D では短く映るので、
  * 長さの基準があれば傾きの大きさを計算できる。
  *   - 正面寄り: 同じ脚の腿の 2D 長さを基準にする（腿の奥行き成分はモデルの値を使う）。縮尺が要らない。
+ *     腿はモデルの値のままなので、脛を前傾させすぎると膝が曲がりすぎる。控えめ係数で脛は立て気味に見積もる。
  *   - 背面寄り: 腰幅＋肩幅（正対していれば縮まない）を基準にし、脛がもっとも立ったコマを SHIN_MIN_LEAN_DEG とみなして較正する。
  *   - 真横寄り: 前後の傾きは 2D にそのまま映り、モデルも正確なので補正しない（向きに応じて滑らかに効きを弱める）。
  * 前後の向き（符号）は「膝が足首より体の前方」とする。スキーブーツを履いていれば脛は必ず前傾するため。
  * 大きさは 2D の縮みだけから決めるので、脛が立った滑りは立ったまま表示される（上手な姿勢に寄せる補正ではない）。
+ * 補正量と向きは時間方向に平均し、2D 検出のぶれで脛が前後にぶらつかないようにする。
  *
  * @param raw モデル出力 [length, 17, 3]（カメラ座標、y 下・z 奥）。変更しない。
  * @param input モデルへの 2D 入力 [length, 17, 3]（正規化座標 x, y と信頼度）。
@@ -527,7 +532,7 @@ export function correctShinDepth(raw: Float32Array, input: Float32Array, valid: 
       } else if (shinPerWidth > 0 && widthMax[i] > 0) {
         ratio = shin[i] / (shinPerWidth * widthMax[i]);
       }
-      inPlane[i] = Math.min(1, ratio * SHIN_RATIO_MARGIN);
+      inPlane[i] = Math.min(1, ratio * (facing[i] < 0 ? SHIN_RATIO_MARGIN_FRONT : SHIN_RATIO_MARGIN_REAR));
     }
     // 2. 時間方向に平均してぶれを抑える
     const r = movingMean(inPlane, valid, SHIN_TEMPORAL_HALF);
