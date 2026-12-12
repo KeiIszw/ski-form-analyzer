@@ -1308,7 +1308,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                         className={`btn btn-chip ${centerTrack ? 'active' : ''}`}
                         onClick={() => setCenterTrack((prev) => !prev)}
                       >
-                        {centerTrack ? '中央追尾 ON' : '全体表示'}
+                        {centerTrack ? '追尾 ON' : '追尾 OFF'}
                       </button>
                       {centerTrack && (
                         <button
@@ -1316,7 +1316,7 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
                           className={`btn btn-chip ${trackZoom > 1.1 ? 'active' : ''}`}
                           onClick={() => setTrackZoom((z) => (z === 1.0 ? 1.35 : 1.0))}
                         >
-                          {trackZoom > 1.1 ? '拡大ズーム' : '標準ズーム'}
+                          拡大
                         </button>
                       )}
                     </>
@@ -1704,60 +1704,6 @@ export const AnalyzeTab: React.FC<AnalyzeTabProps> = ({
         )}
       </div>
 
-      {currentRun && (
-        <>
-          <div className="card">
-            <div className="card-title">
-              <span>フォーム解析サマリー</span>
-              <span className="muted">検出率 {currentRun.summary.detectionRatePct}%</span>
-            </div>
-            <div className="metrics-grid">
-              <div className="metric-box">
-                <div className="metric-label">ターン数</div>
-                <div className="metric-value" style={{ color: 'var(--accent)' }}>
-                  {currentRun.summary.turnCount}
-                  <span style={{ fontSize: '0.82rem', fontWeight: 400 }}> 回</span>
-                </div>
-                <div className="metric-sub">
-                  左 {currentRun.summary.leftTurnCount} 回 / 右 {currentRun.summary.rightTurnCount}{' '}
-                  回
-                </div>
-              </div>
-              <div className="metric-box">
-                <div className="metric-label">左右対称性</div>
-                <div className="metric-value" style={{ color: 'var(--emerald)' }}>
-                  {currentRun.summary.symmetryScore}%
-                </div>
-                <div className="metric-sub">
-                  左 {currentRun.summary.avgLeftMaxInclinationDeg}° / 右{' '}
-                  {currentRun.summary.avgRightMaxInclinationDeg}°
-                </div>
-              </div>
-              <div className="metric-box">
-                <div className="metric-label">平均外向傾</div>
-                <div className="metric-value">{currentRun.summary.avgAngulationDeg}°</div>
-                <div className="metric-sub">
-                  平均 {currentRun.summary.avgTurnDurationSec}s / ターン
-                </div>
-              </div>
-              <div className="metric-box">
-                <div className="metric-label">膝角度（左 / 右）</div>
-                <div className="metric-value" style={{ fontSize: '1.08rem' }}>
-                  左 {currentRun.summary.avgLeftKneeFlexionDeg}° / 右{' '}
-                  {currentRun.summary.avgRightKneeFlexionDeg}°
-                </div>
-                <div className="metric-sub">左右平均 {currentRun.summary.avgKneeFlexionDeg}°</div>
-              </div>
-              <div className="metric-box">
-                <div className="metric-label">肩傾き</div>
-                <div className="metric-value">{currentRun.summary.avgShoulderTiltDeg}°</div>
-                <div className="metric-sub">水平基準の平均</div>
-              </div>
-            </div>
-          </div>
-
-        </>
-      )}
     </>
   );
 };

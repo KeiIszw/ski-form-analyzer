@@ -11,7 +11,7 @@
  *   2. `planLiftWindows` / `mergeWindowOutputs`: 27フレーム窓へ分割して推論し、重なりを三角重みで合成する。
  *   3. `correctShinDepth`: 正面・追い撮りで立ちすぎて出る脛の前傾を、2D での脛の縮み方から補正する。
  *   4. `buildPoseTrack`: 骨の長さをラン全体の中央値で固定した表示用 3D 骨格列（メートル、y 上向き）へ変換する。
- *   5. `rotateSubtree` / `computePose3DMetrics`: 3D タブでの関節ドラッグと角度表示に使う。
+ *   5. `rotateSubtree` / `computePose3DMetrics`: 3D タブでの関節ドラッグと、3D 角度の計算（角度は現在画面に表示していない）。
  *
  * 座標系:
  *   - モデル入出力はカメラ座標（x 右、y 下、z 奥）。

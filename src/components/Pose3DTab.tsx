@@ -16,7 +16,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AnalyzedRun } from '../types';
 import {
   H36M_JOINT_LABELS,
-  computePose3DMetrics,
   frameIndexAtTime,
   getPoseAt,
   getPoseTrackEndSec,
@@ -230,7 +229,6 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
   }, [track, isPlaying, viewTime, basePose, frameIndex, editTick]);
 
   const isEdited = frameIndex !== null && editsRef.current.has(frameIndex);
-  const metrics = useMemo(() => (pose ? computePose3DMetrics(pose) : null), [pose]);
 
   // 3. three.js シーンをマウント時に生成する
   useEffect(() => {
@@ -411,7 +409,6 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
     syncToAnalyze();
   };
 
-  const fmt = (deg: number) => `${deg.toFixed(0)}°`;
   const endSec = track ? getPoseTrackEndSec(track) : 0;
 
   return (
@@ -706,42 +703,6 @@ export const Pose3DTab: React.FC<Pose3DTabProps> = ({ isActive, run, timeSec, on
         )}
       </div>
 
-      {metrics && (
-        <div className="card">
-          <div className="card-title">
-            <span>3D 角度{isEdited ? '（編集後）' : ''}</span>
-          </div>
-          <div className="metrics-grid">
-            <div className="metric-box">
-              <div className="metric-label">膝の角度 左 / 右</div>
-              <div className="metric-value">
-                {fmt(metrics.leftKneeDeg)} / {fmt(metrics.rightKneeDeg)}
-              </div>
-              <div className="metric-sub">180° で伸びきり</div>
-            </div>
-            <div className="metric-box">
-              <div className="metric-label">股関節の角度 左 / 右</div>
-              <div className="metric-value">
-                {fmt(metrics.leftHipDeg)} / {fmt(metrics.rightHipDeg)}
-              </div>
-              <div className="metric-sub">肩-腰-膝、小さいほど深く曲げている</div>
-            </div>
-            <div className="metric-box">
-              <div className="metric-label">上体の傾き</div>
-              <div className="metric-value">{fmt(metrics.trunkLeanDeg)}</div>
-              <div className="metric-sub">画面の上方向に対する骨盤→胸の角度</div>
-            </div>
-            <div className="metric-box">
-              <div className="metric-label">外向（肩と腰のねじれ）</div>
-              <div className="metric-value">{fmt(metrics.counterRotationDeg)}</div>
-              <div className="metric-sub">上から見た肩ラインと腰ラインの角度差</div>
-            </div>
-          </div>
-          <p className="muted" style={{ marginTop: 10, marginBottom: 0 }}>
-            3D は1台のカメラ映像から AI（MotionAGFormer）で奥行きを推定した参考値です。特に奥行き方向は誤差を含みます（正面・追い撮りでは、脛の前傾を映像での脛の縮み方から補正しています）。
-          </p>
-        </div>
-      )}
     </>
   );
 };

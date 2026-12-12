@@ -6,10 +6,16 @@
  * 折りたたみ式マークアップバーを開いて自由線・直線・3点角度計測を描画できる。
  */
 
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import type { AnalyzedRun } from '../types';
 import { drawSkeletonOnCanvas } from '../lib/skeletonDraw';
-import { interpolateLandmarksAtTime } from '../lib/trackingView';
+import {
+  IDENTITY_VIEWPORT,
+  buildSmoothedTrackingCamera,
+  interpolateLandmarksAtTime,
+  sampleTrackingViewport,
+  type TrackingKeyframe,
+} from '../lib/trackingView';
 import { ColumnSplitter, ResizeGrip, usePaneHeight } from './PaneResize';
 import {
   IconCamera,
@@ -86,6 +92,9 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const [shapesB, setShapesB] = useState<StrokeShape[]>([]);
   /** 動画 A に解析タブと同じ骨格を重ねるか（動画 A が解析した動画の時だけ有効）。 */
   const [showSkeletonA, setShowSkeletonA] = useState(true);
+  /** 動画 A をスキーヤー中心に追尾表示するか、その拡大率（解析タブと同じ 1.0 / 1.35）。 */
+  const [centerTrackA, setCenterTrackA] = useState(true);
+  const [trackZoomA, setTrackZoomA] = useState<1.0 | 1.35>(1.0);
   /** PC の2列表示での左列の幅（%）。 */
   const [leftColumnPct, setLeftColumnPct] = useState(50);
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -105,6 +114,28 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
   const urlA = localUrlA ?? (hasActivated ? primaryVideoUrl : null);
   /** 動画 A が解析タブの動画のままで、解析結果がある（骨格を重ねられる）か。 */
   const isAnalyzedVideoA = !localUrlA && Boolean(primaryVideoUrl) && Boolean(currentRun);
+  /** 動画 A の再生範囲（解析タブでトリミングした解析区間）。別の動画を選んだ時は制限しない。 */
+  const trimA = isAnalyzedVideoA && currentRun ? currentRun.rangeSec : null;
+  const trackingCameraA = useMemo(
+    () => (isAnalyzedVideoA && currentRun ? buildSmoothedTrackingCamera(currentRun.frames, trackZoomA) : []),
+    [isAnalyzedVideoA, currentRun, trackZoomA],
+  );
+  /** 動画 A の合成表示の設定。毎回作り直すと描画ループが再登録されるため、内容が変わった時だけ作る。 */
+  const analysisA = useMemo(
+    () =>
+      isAnalyzedVideoA && currentRun
+        ? {
+            run: currentRun,
+            showSkeleton: showSkeletonA,
+            trackingCamera: centerTrackA ? trackingCameraA : [],
+            trim: currentRun.rangeSec,
+          }
+        : null,
+    [isAnalyzedVideoA, currentRun, showSkeletonA, centerTrackA, trackingCameraA],
+  );
+  /** 動画 A の時刻をトリミング範囲（無ければ動画の長さ）に収める。 */
+  const clampA = (video: HTMLVideoElement, t: number) =>
+    trimA ? Math.max(trimA.start, Math.min(trimA.end, t)) : clampVideoTime(video, t);
   const urlB = localUrlB;
   const hasActiveTargetB = targetMode === 'pose3d' ? pose3dReady : Boolean(urlB);
   const canTransport = Boolean(urlA || hasActiveTargetB);
@@ -135,17 +166,17 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     }
   }, [primaryVideoUrl, localUrlA]);
 
-  // 動画Aが解析元動画（自動引き継ぎ）のまま 3D 姿勢モードを選んだ場合、
-  // ユーザーが手動で同期点を設定していなければ解析区間の開始時刻へ動画Aの同期点・再生位置を自動で揃える
+  // 動画Aが解析元動画（自動引き継ぎ）のままなら、ユーザーが手動で同期点を設定していない限り
+  // 解析区間（トリミング範囲）の開始時刻へ動画Aの同期点・再生位置を自動で揃える
   useEffect(() => {
-    if (targetMode !== 'pose3d' || localUrlA || manualSyncARef.current || !currentRun) return;
+    if (localUrlA || manualSyncARef.current || !currentRun) return;
     const start = currentRun.rangeSec.start;
     setSyncOffsetA(start);
     const a = videoARef.current;
     if (a && a.paused && Math.abs(a.currentTime - start) > 0.05) {
       a.currentTime = clampVideoTime(a, start);
     }
-  }, [targetMode, localUrlA, currentRun]);
+  }, [localUrlA, currentRun]);
 
   // 他タブへ切り替えた際は再生を止めてリソース消費を防ぐ
   useEffect(() => {
@@ -206,8 +237,8 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
       pauseAll();
     } else {
       if (a) {
-        if (a.ended) {
-          a.currentTime = clampVideoTime(a, syncOffsetA);
+        if (a.ended || (trimA && a.currentTime >= trimA.end - 0.02)) {
+          a.currentTime = clampA(a, syncOffsetA);
         }
         a.playbackRate = playbackRate;
         a.play().catch(() => {});
@@ -229,7 +260,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     pauseAll();
     const a = videoARef.current;
     const b = videoBRef.current;
-    if (a) a.currentTime = clampVideoTime(a, syncOffsetA);
+    if (a) a.currentTime = clampA(a, syncOffsetA);
     if (targetMode === 'pose3d') {
       pose3dRef.current?.jumpToSyncStart();
     } else if (b) {
@@ -241,7 +272,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
     pauseAll();
     const a = videoARef.current;
     const b = videoBRef.current;
-    if (a) a.currentTime = clampVideoTime(a, a.currentTime + deltaSec);
+    if (a) a.currentTime = clampA(a, a.currentTime + deltaSec);
     if (targetMode === 'pose3d') {
       pose3dRef.current?.stepBy(deltaSec);
     } else if (b) {
@@ -411,6 +442,25 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
           headerLeft={<span />}
           headerExtra={
             isAnalyzedVideoA ? (
+              <>
+              <button
+                type="button"
+                className={`btn btn-chip ${centerTrackA ? 'active' : ''}`}
+                aria-pressed={centerTrackA}
+                onClick={() => setCenterTrackA((v) => !v)}
+              >
+                {centerTrackA ? '追尾 ON' : '追尾 OFF'}
+              </button>
+              {centerTrackA && (
+                <button
+                  type="button"
+                  className={`btn btn-chip ${trackZoomA > 1.1 ? 'active' : ''}`}
+                  aria-pressed={trackZoomA > 1.1}
+                  onClick={() => setTrackZoomA((z) => (z === 1.0 ? 1.35 : 1.0))}
+                >
+                  拡大
+                </button>
+              )}
               <button
                 type="button"
                 className={`btn btn-icon ${showSkeletonA ? 'btn-primary' : ''}`}
@@ -421,6 +471,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               >
                 <IconSkeleton />
               </button>
+              </>
             ) : localUrlA && primaryVideoUrl ? (
               <button
                 type="button"
@@ -437,7 +488,7 @@ export const CompareTab: React.FC<CompareTabProps> = ({ isActive, primaryVideoUr
               </button>
             ) : null
           }
-          skeletonRun={isAnalyzedVideoA && showSkeletonA ? currentRun : null}
+          analysis={analysisA}
           isActive={isActive}
           videoRef={videoARef}
           videoUrl={urlA}
@@ -525,8 +576,16 @@ interface ComparePaneProps {
   headerLeft: React.ReactNode;
   /** 見出し右側の「動画選択」の前に置く追加ボタン（骨格表示の切替など）。 */
   headerExtra?: React.ReactNode;
-  /** 指定時、この解析結果の骨格を動画の再生位置に合わせて重ねて描く。 */
-  skeletonRun?: AnalyzedRun | null;
+  /**
+   * 解析タブの動画を表示する時の設定。指定時は解析区間（trim）だけを再生し、解析タブと同じく
+   * 追尾（trackingCamera が空でなければスキーヤー中心に切り出し）と骨格を 1 枚の Canvas に合成して表示する。
+   */
+  analysis?: {
+    run: AnalyzedRun;
+    showSkeleton: boolean;
+    trackingCamera: TrackingKeyframe[];
+    trim: { start: number; end: number };
+  } | null;
   isActive: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string | null;
@@ -545,7 +604,7 @@ interface ComparePaneProps {
 const ComparePane: React.FC<ComparePaneProps> = ({
   headerLeft,
   headerExtra,
-  skeletonRun = null,
+  analysis = null,
   isActive,
   videoRef,
   videoUrl,
@@ -623,26 +682,62 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     drawAngleDraft(ctx, angleBuffer, drawColor, w, h);
   }, [shapes, draftShape, angleBuffer, drawColor, videoAspect, isActive, canvasTick]);
 
-  /** 動画の現在のコマに合わせて骨格を描く（解析タブと同じ線、前後の解析コマから補間）。 */
-  const drawSkeletonAt = (mediaTimeSec: number) => {
+  /**
+   * 解析タブの動画を表示する時に、現在のコマを合成 Canvas へ描く。
+   * 追尾中は解析タブと同じ平滑化カメラでスキーヤー中心に切り出し、骨格も同じ切り出し座標へ写して重ねる。
+   * 動画と骨格を同じ Canvas に描くことで、別レイヤー同士の 1 コマのずれを防ぐ（解析タブと同じ方式）。
+   */
+  const drawCompositeAt = (mediaTimeSec: number) => {
     const canvas = skeletonCanvasRef.current;
+    const video = videoRef.current;
     if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    if (!analysis || !video) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (video.readyState < 2 || video.videoWidth === 0) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width));
-    const h = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
     }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-    if (!skeletonRun) return;
-    const pose = interpolateLandmarksAtTime(skeletonRun.frames, mediaTimeSec);
-    if (pose) drawSkeletonOnCanvas(ctx, pose.landmarks, w, h);
+    const vp =
+      analysis.trackingCamera.length > 0
+        ? sampleTrackingViewport(analysis.trackingCamera, mediaTimeSec)
+        : IDENTITY_VIEWPORT;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const sx = Math.max(0, Math.min(vw - 1, vp.cropX * vw));
+    const sy = Math.max(0, Math.min(vh - 1, vp.cropY * vh));
+    const sw = Math.max(1, Math.min(vw - sx, vp.cropW * vw));
+    const sh = Math.max(1, Math.min(vh - sy, vp.cropH * vh));
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+    if (!analysis.showSkeleton) return;
+    const pose = interpolateLandmarksAtTime(analysis.run.frames, mediaTimeSec);
+    if (!pose) return;
+    const projected = pose.landmarks.map((pt) => ({
+      ...pt,
+      x: (pt.x - vp.cropX) / vp.cropW,
+      y: (pt.y - vp.cropY) / vp.cropH,
+    }));
+    drawSkeletonOnCanvas(ctx, projected, w, h);
   };
 
-  // 骨格の重ね描き: 再生中は動画のコマごと（requestVideoFrameCallback、無ければ rAF）、停止中は時刻変化ごとに描く
+  /** 解析区間の終わりに来たら止める（トリミングした範囲だけを再生する）。止めた場合 true。 */
+  const stopAtTrimEnd = (v: HTMLVideoElement): boolean => {
+    if (!analysis || v.paused || v.seeking || v.currentTime < analysis.trim.end - 0.02) return false;
+    v.pause();
+    v.currentTime = analysis.trim.end;
+    onVideoEnded();
+    return true;
+  };
+
+  // 合成表示: 再生中は動画のコマごと（requestVideoFrameCallback、無ければ rAF）、停止中は時刻変化ごとに描く
   useEffect(() => {
     const v = videoRef.current as
       | (HTMLVideoElement & {
@@ -650,22 +745,22 @@ const ComparePane: React.FC<ComparePaneProps> = ({
           cancelVideoFrameCallback?: (id: number) => void;
         })
       | null;
-    drawSkeletonAt(v?.currentTime ?? 0);
-    if (!v || !skeletonRun || !isActive) return;
+    drawCompositeAt(v?.currentTime ?? 0);
+    if (!v || !analysis || !isActive) return;
     let cancelled = false;
     let rvfcId: number | null = null;
     let rafId = 0;
     if (typeof v.requestVideoFrameCallback === 'function') {
       const onFrame = (_now: number, meta: { mediaTime: number }) => {
         if (cancelled) return;
-        drawSkeletonAt(meta.mediaTime);
+        if (!stopAtTrimEnd(v)) drawCompositeAt(meta.mediaTime);
         rvfcId = v.requestVideoFrameCallback!(onFrame);
       };
       rvfcId = v.requestVideoFrameCallback(onFrame);
     } else {
       const tick = () => {
         if (cancelled) return;
-        if (!v.paused) drawSkeletonAt(v.currentTime);
+        if (!v.paused && !stopAtTrimEnd(v)) drawCompositeAt(v.currentTime);
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
@@ -675,7 +770,7 @@ const ComparePane: React.FC<ComparePaneProps> = ({
       if (rvfcId !== null) v.cancelVideoFrameCallback?.(rvfcId);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [skeletonRun, isActive, videoUrl, timeSec, canvasTick, videoAspect]);
+  }, [analysis, isActive, videoUrl, timeSec, canvasTick, videoAspect]);
 
   const toNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -725,16 +820,18 @@ const ComparePane: React.FC<ComparePaneProps> = ({
     setDraftShape(null);
   };
 
-  /** 動画フレーム＋マークアップ線を合成した PNG を保存する。 */
+  /** 動画フレーム（解析動画なら追尾・骨格を合成した表示）＋マークアップ線を合成した PNG を保存する。 */
   const handleSaveSnapshot = () => {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) return;
+    const composite = skeletonCanvasRef.current;
+    const src: CanvasImageSource = analysis && composite && composite.width > 1 ? composite : video;
     const out = document.createElement('canvas');
-    out.width = video.videoWidth;
-    out.height = video.videoHeight;
+    out.width = analysis && composite && composite.width > 1 ? composite.width : video.videoWidth;
+    out.height = analysis && composite && composite.width > 1 ? composite.height : video.videoHeight;
     const ctx = out.getContext('2d');
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, out.width, out.height);
+    ctx.drawImage(src, 0, 0, out.width, out.height);
     for (const s of shapes) {
       drawMarkupShape(ctx, s, out.width, out.height);
     }
@@ -822,10 +919,14 @@ const ComparePane: React.FC<ComparePaneProps> = ({
                   src={videoUrl}
                   playsInline
                   muted
-                  preload="metadata"
-                  controls={drawTool === 'none'}
+                  preload={analysis ? 'auto' : 'metadata'}
+                  controls={!analysis && drawTool === 'none'}
                   onLoadedMetadata={handleLoadedMetadata}
-                  onTimeUpdate={(e) => setTimeSec(e.currentTarget.currentTime)}
+                  onLoadedData={(e) => drawCompositeAt(e.currentTarget.currentTime)}
+                  onTimeUpdate={(e) => {
+                    stopAtTrimEnd(e.currentTarget);
+                    setTimeSec(e.currentTarget.currentTime);
+                  }}
                   onSeeking={(e) => setTimeSec(e.currentTarget.currentTime)}
                   onSeeked={(e) => setTimeSec(e.currentTarget.currentTime)}
                   onEnded={onVideoEnded}
@@ -842,6 +943,25 @@ const ComparePane: React.FC<ComparePaneProps> = ({
             </div>
           </div>
           <ResizeGrip targetRef={viewportRef} pane={pane} />
+          {analysis && (
+            <input
+              type="range"
+              className="pose3d-slider"
+              min={analysis.trim.start}
+              max={analysis.trim.end}
+              step={1 / 30}
+              value={Math.min(analysis.trim.end, Math.max(analysis.trim.start, timeSec))}
+              onChange={(e) => {
+                const v = videoRef.current;
+                if (!v) return;
+                v.pause();
+                v.currentTime = Number(e.target.value);
+                setTimeSec(v.currentTime);
+                onVideoEnded();
+              }}
+              aria-label="動画の再生位置（解析区間）"
+            />
+          )}
           <div className="row-between" style={{ marginTop: 8 }}>
             <span className="muted">
               現在 {timeSec.toFixed(2)}s / 同期点 {syncOffset.toFixed(2)}s
