@@ -1,6 +1,6 @@
-# Cloudflare Pages + Cloudflare R2 での公開手順
+# Cloudflare Workers + Cloudflare R2 での公開手順
 
-EdgeTrace はフロントエンド（約 430 KB）を **Cloudflare Pages**、大容量の ONNX モデル（計約 151 MB、単一ファイル最大約 83 MB）を **Cloudflare R2** から分離配信する構成に対応しています。
+EdgeTrace はフロントエンド（約 430 KB）を **Cloudflare Workers の静的アセット**、大容量の ONNX モデル（計約 151 MB、単一ファイル最大約 83 MB）を **Cloudflare R2** から分離配信する構成に対応しています。
 
 - アプリ本体は初回アクセス時に Cache Storage API（`edgetrace-models-v1`）へモデルを永続キャッシュするため、2 回目以降はモデルを再ダウンロードせずに動作します。
 - ONNX Runtime Web の WASM バイナリは実行時に jsDelivr CDN から読み込まれるため、ビルド成果物 `dist/` には 25 MiB を超えるファイルが含まれません。
@@ -9,7 +9,7 @@ EdgeTrace はフロントエンド（約 430 KB）を **Cloudflare Pages**、大
 
 1. Cloudflare ダッシュボードで **R2 Object Storage → バケットを作成**（例: `edgetrace-models`）。
 2. バケットの **設定（Settings）** から **公開開発 URL（`r2.dev`）を有効化**（または独自ドメインを接続）し、発行されたベース URL（例: `https://pub-xxxxxxxxxxxxxxxx.r2.dev`）を控えます。
-3. 同じくバケットの **設定 → CORS ポリシー** に以下を設定します（本番ドメインだけに絞る場合は `AllowedOrigins` を `https://<your-project>.pages.dev` に変更してください）。
+3. 同じくバケットの **設定 → CORS ポリシー** に以下を設定します（本番ドメインだけに絞る場合は `AllowedOrigins` を `https://<worker名>.<アカウントのサブドメイン>.workers.dev` に変更してください）。
 
 ```json
 [
@@ -37,14 +37,18 @@ npx wrangler login
 ./scripts/upload-models-r2.sh edgetrace-models
 ```
 
-## 3. Cloudflare Pages で GitHub 連携デプロイ
+## 3. Cloudflare Workers へデプロイ
 
-1. Cloudflare ダッシュボードで **Workers & Pages → 作成 → Pages → Git に接続** から本リポジトリを選択します。
-2. ビルド設定を入力します。
-   - **Build command**: `npm run build`
-   - **Build output directory**: `dist`
-3. **環境変数（Environment variables）** に次を追加してデプロイします（Production / Preview 両方）。
-   - 変数名: `VITE_MODEL_BASE_URL`
-   - 値: 手順 1 で控えた R2 の公開ベース URL（例: `https://pub-xxxxxxxxxxxxxxxx.r2.dev`、末尾 `/` 不要）
+アプリは Worker スクリプトを持たない静的アセットだけの構成です。設定はリポジトリ直下の [`wrangler.jsonc`](../wrangler.jsonc)（`dist/` を配信、SPA として未知のパスにも `index.html` を返す）にあります。`public/_headers` のセキュリティヘッダーは Workers でもそのまま適用されます。
+
+R2 の公開ベース URL（手順 1 で控えたもの、末尾 `/` 不要）をビルド時に埋め込み、Wrangler でデプロイします。
+
+```bash
+npx wrangler login
+VITE_MODEL_BASE_URL=https://pub-xxxxxxxxxxxxxxxx.r2.dev npm run build
+npx wrangler deploy
+```
+
+GitHub への push で自動デプロイしたい場合は、Cloudflare ダッシュボードの **Workers & Pages → 対象の Worker → 設定 → ビルド** でリポジトリを接続し、ビルドコマンド `npm run build`、デプロイコマンド `npx wrangler deploy`、ビルド変数 `VITE_MODEL_BASE_URL` を設定します。
 
 ローカル開発時は `VITE_MODEL_BASE_URL` を未設定のままにすると、`public/models/` から自動で読み込まれます（[`.env.example`](../.env.example) 参照）。

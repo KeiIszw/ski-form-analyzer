@@ -46,4 +46,4 @@ done
 
 echo ""
 echo "完了しました。Cloudflare R2 バケットの公開 URL（https://pub-xxxx.r2.dev 等）を"
-echo "Cloudflare Pages の環境変数 VITE_MODEL_BASE_URL に設定してデプロイしてください。"
+echo "ビルド時の環境変数 VITE_MODEL_BASE_URL に設定して Cloudflare Workers へデプロイしてください（docs/deploy-cloudflare.md 参照）。"

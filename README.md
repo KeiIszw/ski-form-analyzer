@@ -60,7 +60,7 @@ npm run preview
 
 ## デプロイ
 
-Cloudflare Pages（アプリ本体）と Cloudflare R2（ONNX モデル）での公開手順は [docs/deploy-cloudflare.md](./docs/deploy-cloudflare.md) を参照してください。
+Cloudflare Workers（アプリ本体）と Cloudflare R2（ONNX モデル）での公開手順は [docs/deploy-cloudflare.md](./docs/deploy-cloudflare.md) を参照してください。
 
 ## License
 

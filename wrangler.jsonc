@@ -1,0 +1,13 @@
+// Cloudflare Workers（静的アセット）で EdgeTrace を配信する設定。
+// アプリはビルド済みの dist/ をそのまま配る SPA で、サーバー側の処理（Worker スクリプト）は持たない。
+// ONNX モデルは容量が大きいので R2（VITE_MODEL_BASE_URL）から配り、ここには含めない。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ski-form-analyzer",
+  "compatibility_date": "2026-12-13",
+  "assets": {
+    "directory": "./dist",
+    // ルート以外のパスにも index.html を返す（Pages の SPA 自動判定と同じ動き）
+    "not_found_handling": "single-page-application"
+  }
+}
