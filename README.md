@@ -2,7 +2,7 @@
 
 動画のサーバーアップロード不要で、PC／スマホのブラウザ内だけでスキー滑走フォームの骨格推定・角度解析・並列比較を行えるフロントエンド Web アプリです。
 
-**デモ**: https://ski-form-analyzer.pages.dev/
+**デモ**: https://ski-form-analyzer.keiszw.workers.dev/
 
 ![EdgeTrace Demo](docs/demo.gif)
 
